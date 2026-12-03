@@ -18,17 +18,17 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
   * **Configurable Hazard Override Style (`hazardOffStyle`):** Choose whether pressing Left or Right during active Hazards ignores the turn input (`1`), switches directly to the turn signal (`2`), or cancels all signals off (`3`).
 * **IMU-Assisted Motion & Braking Detection (Optional):**
   * **Auto-Brake & Emergency Strobe:** Uses gravity-compensated forward deceleration to trigger standard brake lights (`-2.5 m/s²` default) or rapid emergency brake strobing (`-6.5 m/s²` default)—even during engine braking or downshifting without touching the pedal.
-  * **Auto-Turn Signal Cancel:** Integrates Z-axis gyroscope yaw rate to automatically cancel turn signals after completing a corner (`65°` threshold default), with automatic yaw reset (`3000 ms` default) if steering straightens out before completing a turn.
+  * **Auto-Turn Signal Cancel:** Integrates Z-axis gyroscope yaw rate to automatically cancel turn signals after completing a corner (`65°` threshold default), with automatic yaw reset (`3s` default) if steering straightens out before completing a turn.
 * **3-Tier Turn Signal Press Durations:** Supports short micro-taps (`<= 0.5s` press runs for `3.2s`), medium presses (`> 0.5s and <= 5s` press runs for `16s`), and long holds (`> 5s` latches ON indefinitely until canceled manually or by MPU yaw completion).
 * **6 Active Output Circuits + 2 Spare Relays:** Drives Front Left, Front Right, Rear Left/Brake, Rear Right/Brake, Running Lights (DRLs tied to Ignition ON), and Horn, leaving 2 onboard relays (`GPIO 12`, `GPIO 13`) spare for future accessories.
 * **3-Profile Power & ESP32 Light-Sleep Supervisor:**
   * **Profile 1 (Active — Ignition ON):** Full system active with MPU6050 telemetry running.
   * **Profile 2 (Stationary — Ignition OFF, Hazards or Web Portal Active):** Places MPU6050 into low-power hardware sleep while keeping Hazards and/or the Wi-Fi configuration portal running.
-  * **Profile 3 (Deep Standby — ESP32 Light Sleep):** When `useLightSleep` is enabled and Ignition, Hazards, and Web Portal have been inactive for `sleepDelayMs` (`3000 ms` default), grounds all outputs, sleeps the MPU6050, and enters ESP32 Light Sleep—waking immediately on `Ignition` (`GPIO 4`) or `Hazard` (`GPIO 5`).
-* **Dual-Core Hardware Task Watchdog (`esp_task_wdt`):** Monitors both Core 0 (`core0_wdt_task`) and Core 1 (`supervisor_task`) with a `3000 ms` panic timeout and cleanly unsubscribes/re-subscribes across Light Sleep transitions.
+  * **Profile 3 (Deep Standby — ESP32 Light Sleep):** When `useLightSleep` is enabled and Ignition, Hazards, and Web Portal have been inactive for `sleepDelayMs` (`3s` default), grounds all outputs, sleeps the MPU6050, and enters ESP32 Light Sleep—waking immediately on `Ignition` (`GPIO 4`) or `Hazard` (`GPIO 5`).
+* **Dual-Core Hardware Task Watchdog (`esp_task_wdt`):** Monitors both Core 0 (`core0_wdt_task`) and Core 1 (`supervisor_task`) with a `3s` panic timeout and cleanly unsubscribes/re-subscribes across Light Sleep transitions.
 * **Captive Wi-Fi Configuration, Live Diagnostics, Live Logs & Safe OTA Portal:**
   * Launches a Wi-Fi Access Point (`Vehicle_Light_Config`) with wildcard DNS captive portal redirection (`http://192.168.4.1`) automatically on Ignition ON (when `autoLaunchWebOnIgn` is enabled) or manually via **Horn + Hazard**.
-  * Includes live RAM updates, persistent NVS flash saves (`"VLC_Cfg"` namespace), factory reset, remote reboot, background MPU6050 calibration, `100 ms` live hardware I/O & 12-task stack headroom diagnostics, a live 30-line RAM ring-buffer log viewer (active when `logTarget` uses Buffer), and validated OTA (`.bin`) firmware updates with automatic output shutdown.
+  * Includes live RAM updates, persistent NVS flash saves (`"VLC_Cfg"` namespace), factory reset, remote reboot, background MPU6050 calibration, `0.1s` live hardware I/O & 12-task stack headroom diagnostics, a live 30-line RAM ring-buffer log viewer (active when `logTarget` uses Buffer), and validated OTA (`.bin`) firmware updates with automatic output shutdown.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 ├── dispatcher.hpp / dispatcher.cpp # Core 1 central event router for buttons, MPU events, Ignition, and Web Portal
 ├── supervisor.hpp / supervisor.cpp # 3-profile power manager, dual-core WDT, and ESP32 Light-Sleep supervisor
 ├── logging.hpp / logging.cpp       # Asynchronous FreeRTOS queue logger with Serial & 30-line RAM ring buffer
-└── web_portal.hpp / web_portal.cpp # Captive DNS + HTTP server, Settings, 100ms Diagnostics, Live Logs & OTA
+└── web_portal.hpp / web_portal.cpp # Captive DNS + HTTP server, Settings, 0.1s Diagnostics, Live Logs & OTA
 ```
 ## Hardware Components
 
@@ -136,7 +136,7 @@ Install the following libraries via **Sketch > Include Library > Manage Librarie
 4. Press **`EN` (RESET)** once uploading finishes to boot the dual-core firmware.
 
 ### 4. Accessing the Captive Wi-Fi Configuration Portal
-* **Automatic Launch on Ignition ON:** Enabled by default (`autoLaunchWebOnIgn = true`). Turning Ignition ON launches the Wi-Fi Access Point (`Vehicle_Light_Config`, Password: `12345678`) for `portalTimeoutMs` (`300,000 ms` / 5 minutes default; `180,000 ms` minimum). When `useIgnition` is enabled, turning Ignition OFF shuts down the portal automatically (unless an OTA upload is actively in progress).
+* **Automatic Launch on Ignition ON:** Enabled by default (`autoLaunchWebOnIgn = true`). Turning Ignition ON launches the Wi-Fi Access Point (`Vehicle_Light_Config`, Password: `12345678`) for `portalTimeoutMs` (`300,000 ms` / 5 minutes default; `180,000 ms` 3 minute minimum). When `useIgnition` is enabled, turning Ignition OFF shuts down the portal automatically (unless an OTA upload is actively in progress).
 * **Manual Launch Combo:** Press **Horn + Hazard** (`GPIO 16 + GPIO 5`) together (when Ignition is ON, or anytime if `useIgnition` is disabled) to start the portal or reset its inactivity timer.
 * Connect to `Vehicle_Light_Config`—your phone or laptop should open the captive portal automatically, or you can browse directly to **`http://192.168.4.1`**.
 * *Mobile OTA Tip:* Some phone captive portal popups block `<input type="file">` dialogs. If selecting a `.bin` file does not work inside the popup, open **`http://192.168.4.1`** directly in Safari or Chrome.
