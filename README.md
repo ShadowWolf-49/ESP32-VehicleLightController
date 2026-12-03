@@ -148,10 +148,10 @@ All 39 runtime parameters are stored on first boot and persisted in Non-Volatile
 
 | Web Portal Label | C++ Variable (`config.cpp`) | NVS Key (`VLC_Cfg`) | Type | Default | Description & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Use Ignition Lockout** | `useIgnition` | `useIgn` | `bool` | `true` | Blocks non-hazard inputs & combos when Ignition (`GPIO 4`) is OFF. |
+| **Use Ignition Lockout** | `useIgnition` | `useIgn` | `bool` | `false` | Blocks non-hazard inputs & combos when Ignition (`GPIO 4`) is OFF. |
 | **Use Running Lights** | `useRunningLights` | `useRun` | `bool` | `true` | Energizes `OutRunning` (`GPIO 27`) whenever Ignition is ON. |
 | **Use Brake Lights** | `useBrakelights` | `useBrk` | `bool` | `true` | Enables rear brake light outputs from pedal and MPU auto-brake. |
-| **Use MPU6050 Telemetry*** | `useMPU` | `useMpu` | `bool` | `true` | Master toggle for MPU6050 I2C initialization & telemetry task *(Save + Reboot to start)*. |
+| **Use MPU6050 Telemetry*** | `useMPU` | `useMpu` | `bool` | `false` | Master toggle for MPU6050 I2C initialization & telemetry task *(Save + Reboot to start)*. |
 | **Use MPU Auto-Brake** | `useMPUBrake` | `mpuBrk` | `bool` | `true` | Triggers standard & emergency brake lights on forward deceleration. |
 | **Use MPU Auto-Turn Cancel** | `useMPUTurnSignal` | `mpuTrn` | `bool` | `true` | Auto-cancels turn signals using Z-axis gyro yaw integration. |
 | **Use Automatic Light Sleep** | `useLightSleep` | `useSlp` | `bool` | `true` | Enters ESP32 Light Sleep after `sleepDelayMs` when parked and idle. |
@@ -171,7 +171,7 @@ All 39 runtime parameters are stored on first boot and persisted in Non-Volatile
 | Web Portal Label | C++ Variable (`config.cpp`) | NVS Key (`VLC_Cfg`) | Type | Default | Description & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Log Severity Level** | `logLevel` | `logLvl` | `LogLevel` | `3` | `0` = Error, `1` = Warn, `2` = Info, `3` = Debug (All). |
-| **Log Output Target** | `logTarget` | `logTgt` | `LogTarget` | `0` | `0` = Serial Only, `1` = Buffer Only (Live Web), `2` = Serial & Buffer. |
+| **Log Output Target** | `logTarget` | `logTgt` | `LogTarget` | `2` | `0` = Serial Only, `1` = Buffer Only (Live Web), `2` = Serial & Buffer. |
 | **Wi-Fi SSID Name** | `AP_SSID` | `apSsid` | `String` | `"Vehicle_Light_Config"` | Access Point SSID (`1–31` characters). |
 | **Wi-Fi Password (8+ chars)** | `AP_PASS` | `apPass` | `String` | `"12345678"` | WPA2 Access Point password (`8–63` characters). |
 | **Auto-Launch Portal on Ignition ON** | `autoLaunchWebOnIgn` | `webIgn` | `bool` | `true` | Automatically launches the Wi-Fi portal when Ignition turns ON. |
