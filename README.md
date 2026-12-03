@@ -19,7 +19,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 * **IMU-Assisted Motion & Braking Detection (Optional):**
   * **Auto-Brake & Emergency Strobe:** Uses gravity-compensated forward deceleration to trigger standard brake lights (`-2.5 m/s²` default) or rapid emergency brake strobing (`-6.5 m/s²` default)—even during engine braking or downshifting without touching the pedal.
   * **Auto-Turn Signal Cancel:** Integrates Z-axis gyroscope yaw rate to automatically cancel turn signals after completing a corner (`65°` threshold default), with automatic yaw reset (`3000 ms` default) if steering straightens out before completing a turn.
-* **3-Tier Turn Signal Press Durations:** Supports short micro-taps (`<= 500 ms` press runs for `3.2 s`), medium presses (`501–5000 ms` press runs for `16.0 s`), and long holds (`> 5000 ms` latches ON indefinitely until canceled manually or by MPU yaw completion).
+* **3-Tier Turn Signal Press Durations:** Supports short micro-taps (`<= 0.5s` press runs for `3.2s`), medium presses (`> 0.5s and <= 5s` press runs for `16s`), and long holds (`> 5s` latches ON indefinitely until canceled manually or by MPU yaw completion).
 * **6 Active Output Circuits + 2 Spare Relays:** Drives Front Left, Front Right, Rear Left/Brake, Rear Right/Brake, Running Lights (DRLs tied to Ignition ON), and Horn, leaving 2 onboard relays (`GPIO 12`, `GPIO 13`) spare for future accessories.
 * **3-Profile Power & ESP32 Light-Sleep Supervisor:**
   * **Profile 1 (Active — Ignition ON):** Full system active with MPU6050 telemetry running.
