@@ -280,7 +280,10 @@ void ConfigStorage::resetDefaults() const {
     sleepDelayMs             = s_defaults.sleepDelayMs;
     save();
 
-    if (useIgnition && ((inputs.getRawMask() & kMaskIgnition) == 0)) {
+    const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
+    outputs.setIgnition(useIgnition && ignPinOn);
+
+    if (useIgnition && !ignPinOn) {
         if (!outputs.getDiagState().hazardActive) {
             inputs.notifySignalsOff();
             mpuSensor.setActiveTurnSignal(CMD_OFF);

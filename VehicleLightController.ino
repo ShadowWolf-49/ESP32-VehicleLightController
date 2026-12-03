@@ -17,46 +17,55 @@ namespace {
  *        (Logger, Outputs, Inputs, MPU6050, Event Dispatcher).
  */
 void setup() {
-    // 1. Load saved settings from NVS flash (or store factory defaults on first boot)
-    storage.begin();
+  // 1. Load saved settings from NVS flash (or store factory defaults on first boot)
+  storage.begin();
 
-    // 2. Initialize asynchronous Serial and/or 30-entry RAM log buffer
-    sysLog.begin();
-    sysLog.info(TAG, "Starting Vehicle Light Controller...");
+  // 2. Initialize asynchronous Serial and/or 30-entry RAM log buffer
+  sysLog.begin();
+  sysLog.info(TAG, "Starting Vehicle Light Controller...");
 
-    // 3. Configure output GPIOs to safe OFF and start all 5 output tasks
-    if (outputs.begin() != ESP_OK) {
-        sysLog.error(TAG, "Fatal: Failed to initialize outputs!");
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-
-    // 4. Configure input GPIOs, attach IRAM interrupts, and start the input task
-    if (inputs.begin() != ESP_OK) {
-        sysLog.error(TAG, "Fatal: Failed to initialize inputs!");
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-
-    // 5. Initialize MPU6050 I2C sensor, load NVS calibration, and start telemetry task
-    mpuSensor.begin();
-
-    // 6. Launch dedicated event dispatcher task
-    if (events.begin() != ESP_OK) {
-        sysLog.error(TAG, "Fatal: Failed to initialize event dispatcher!");
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-    // 7. Launch power profile & ESP32 Light-Sleep supervisor task
-    if (supervisor.begin() != ESP_OK) {
-      sysLog.error(TAG, "Fatal: Failed to initialize power supervisor!");
+  // 3. Configure output GPIOs to safe OFF and start all 5 output tasks
+  if (outputs.begin() != ESP_OK) {
+      sysLog.error(TAG, "Fatal: Failed to initialize outputs!");
       while (true) {
           vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+  }
+
+  // 4. Configure input GPIOs, attach IRAM interrupts, and start the input task
+  if (inputs.begin() != ESP_OK) {
+      sysLog.error(TAG, "Fatal: Failed to initialize inputs!");
+      while (true) {
+          vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+  }
+
+  // 5. Initialize MPU6050 I2C sensor, load NVS calibration, and start telemetry task
+  mpuSensor.begin();
+
+  // 6. Launch dedicated event dispatcher task
+  if (events.begin() != ESP_OK) {
+      sysLog.error(TAG, "Fatal: Failed to initialize event dispatcher!");
+      while (true) {
+          vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+  }
+  // 7. Launch power profile & ESP32 Light-Sleep supervisor task
+  if (supervisor.begin() != ESP_OK) {
+    sysLog.error(TAG, "Fatal: Failed to initialize power supervisor!");
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
-}
+  }
+
+  // 8. Running Lights require useIgnition == true AND physical Ignition ON;
+  //    auto-launch Web Portal at boot when standalone (!useIgnition) or Ignition ON
+  const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
+  outputs.setIgnition(useIgnition && ignPinOn);
+
+  if (autoLaunchWebOnIgn && (!useIgnition || ignPinOn)) {
+      webPortal.start();
+  }
 }
 
 /**

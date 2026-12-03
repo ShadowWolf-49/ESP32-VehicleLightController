@@ -634,9 +634,12 @@ namespace {
         useLogging         = s_server.hasArg("useLog");
         autoLaunchWebOnIgn = s_server.hasArg("webIgn");
 
+        // Running Lights require useIgnition == true AND physical Ignition ON;
+        // enforce Ignition-OFF turn-signal lockout immediately if useIgnition is active
+        const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
+        outputs.setIgnition(useIgnition && ignPinOn);
 
-        // Enforce Ignition-OFF lockout immediately if useIgnition was enabled while Ignition is OFF
-        if (useIgnition && ((inputs.getRawMask() & kMaskIgnition) == 0)) {
+        if (useIgnition && !ignPinOn) {
             if (!outputs.getDiagState().hazardActive) {
                 inputs.notifySignalsOff();
                 mpuSensor.setActiveTurnSignal(CMD_OFF);

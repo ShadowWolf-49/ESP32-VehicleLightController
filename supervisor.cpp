@@ -65,7 +65,7 @@ namespace {
             }
 
             const uint32_t now           = millis();
-            const bool     ignitionOn    = (inputs.getRawMask() & kMaskIgnition) != 0;
+            const bool     ignitionOn    = !useIgnition || ((inputs.getRawMask() & kMaskIgnition) != 0);
             const bool     hazardActive  = outputs.getDiagState().hazardActive;
             const bool     portalRunning = webPortal.isRunning();
 

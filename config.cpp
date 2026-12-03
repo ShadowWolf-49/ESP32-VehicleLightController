@@ -33,14 +33,14 @@ OutputPin* outputPins[NUM_OUTPUTS] = {
 // ============================================================================
 // 3. Default Runtime Features
 // ============================================================================
-bool           useIgnition              = true;                   // Default: Lock out non-hazard inputs when Ignition is OFF
+bool           useIgnition              = false;                  // Default: Disable Lock out non-hazard inputs when Ignition is OFF
 bool           useLogging               = true;                   // Default: Enable formatted logging
-bool           useMPU                   = true;                   // Default: Enable MPU6050 sensor and telemetry task
+bool           useMPU                   = false;                  // Default: Disable MPU6050 sensor and telemetry task
 bool           useMPUBrake              = true;                   // Default: Enable accelerometer-based automatic brake lights
 bool           useMPUTurnSignal         = true;                   // Default: Enable gyroscope yaw-based turn signal auto-cancel
-bool           useRunningLights         = true;                   // Default: Running light relay energizes with Ignition ON
+bool           useRunningLights         = true;                   // Default: Enable running light relay energizes with Ignition ON
 bool           useBrakelights           = true;                   // Default: Enable brake light outputs
-bool           useLightSleep            = true;                   // Default: Enter ESP32 Light Sleep when parked and idle
+bool           useLightSleep            = true;                   // Default: Enable ESP32 Light Sleep when parked and idle
 
 // ============================================================================
 // 4. Default Runtime Settings
@@ -49,7 +49,7 @@ HazardOffStyle hazardOffStyle           = HAZARD_IGNORE_TURNS;    // Default: Ha
 uint32_t       comboWindowMs            = 80;                     // Default: 80 ms simultaneous button combo window
 uint32_t       configIgnWindowMs        = 250;                    // Default: 250 ms window after Ignition ON for Config combo
 LogLevel       logLevel                 = LOG_LEVEL_DEBUG;        // Default: Record Error, Warn, Info, and Debug
-LogTarget      logTarget                = LOG_TO_SERIAL;          // Default: Output to Serial monitor
+LogTarget      logTarget                = LOG_TO_BOTH;            // Default: Output to Buffer and Serial
 float          vehicleYDirection        = 1.0f;                   // Default: +Y axis points toward front of vehicle
 uint16_t       mpuCalSamples            = 200;                    // Default: 200 samples (2.0 seconds, range 200..1000)
 float          mpuBrakeOnThreshold      = -2.5f;                  // Default: -2.5 m/s^2 standard brake trigger

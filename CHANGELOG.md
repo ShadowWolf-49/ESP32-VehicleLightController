@@ -6,6 +6,13 @@ All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are doc
 
 ## - 2026-12-03
 
+### Fixed
+* **Standalone Boot Web Portal Launch:** Auto-launched `webPortal.start()` during `setup()` when `autoLaunchWebOnIgn` is enabled and `useIgnition` is `false` (or `Ignition` is already ON at boot).
+* **Standalone Power Profile Supervision:** Treated `useIgnition == false` as `ignitionOn = true` inside `supervisor.cpp` so the controller remains in **Profile 1 (Active)** instead of entering Light Sleep when no ignition wire is used.
+* **Running Lights Interlock (`OutRunning`):** Gated `outputs.setIgnition(...)` on `useIgnition && ignPinOn` across `setup()`, `dispatcher.cpp`, `web_portal.cpp`, and `storage.cpp` so Running Lights only energize when Ignition Lockout is enabled and physical Ignition (`GPIO 4`) is ON.
+
+## - 2026-12-03
+
 *Upgraded from **V0.8.6** to **V1.0.0**.*
 
 ### Architecture & Codebase Refactoring

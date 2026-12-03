@@ -114,7 +114,7 @@ namespace {
             // ----------------------------------------------------------------
             case CMD_IGNITION_ON:
                 sysLog.info(TAG, "CMD_IGNITION_ON");
-                outputs.setIgnition(true);
+                outputs.setIgnition(useIgnition);
                 if (autoLaunchWebOnIgn) {
                     webPortal.start();
                 }
