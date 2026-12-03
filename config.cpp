@@ -1,147 +1,79 @@
-#include "config.h"
+#include "config.hpp"
 
-// ===================================================================================
-// =======================    User Configuration Settings    =========================
-// ===================================================================================
-uint32_t DEBOUNCE_LOCKOUT        = 15;
-bool useIgnitionInterlock        = false;
-bool diagnosticsOn               = false;
-bool useBrakelights              = true;
-bool useMPUBrake                 = true;
-bool useMPUTurnSignal            = true;
+// ============================================================================
+// 1. Hardware GPIO input Pin Assignments
+// ============================================================================
+Button Left         = {.value = 18};
+Button Right        = {.value = 19};
+Button Hazard       = {.value = 5};
+Button Horn         = {.value = 16};
+Button Brake        = {.value = 17};
+Button Ignition     = {.value = 4};
 
-// Brake-light variables
-uint32_t brakeFlashInterval      = 140;
-uint32_t brakeFlashDuration      = 1000;
-uint32_t EmergencyFlashInterval  = 70;
-uint32_t EmergencyFlashDuration  = 1000;
+// Order MUST match kMaskLeft (bit 0) through kMaskIgnition (bit 5) in config.hpp
+Button* buttons[NUM_BUTTONS] = {
+    &Left, &Right, &Hazard, &Horn, &Brake, &Ignition
+};
 
-// Turn-signal variables
-uint32_t blinkFlashInterval      = 400;
-uint32_t HoldDurationTurning     = 1500;
-uint32_t HoldDurationInfinite    = 5000;
-uint32_t DurationLaneChange      = 5000;
-uint32_t FlashDurationTurning    = 20000;
+// ============================================================================
+// 2. Hardware Output Pin Assignments & Default Settings
+// ============================================================================
+OutputPin OutFrontLeft   = {.value = 32};
+OutputPin OutFrontRight  = {.value = 33};
+OutputPin OutRearLeft    = {.value = 25};
+OutputPin OutRearRight   = {.value = 26};
+OutputPin OutRunning     = {.value = 27};
+OutputPin OutHorn        = {.value = 14};
 
-// Hazard variables
-uint32_t hazardFlashInterval     = 450;
-float brakeHazardPercent         = 70.0;
+OutputPin* outputPins[NUM_OUTPUTS] = {
+    &OutFrontLeft, &OutFrontRight, &OutRearLeft, &OutRearRight,
+    &OutRunning, &OutHorn
+};
 
-// MPU6050 calibration variables
-int samples                      = 300;
-float MIN_MOUNT_ANGLE_X          = -45.0;
-float MAX_MOUNT_ANGLE_X          = 45.0;
-float VEHICLE_Y_DIRECTION        = 1.0;
+// ============================================================================
+// 3. Default Runtime Features
+// ============================================================================
+bool           useIgnition              = true;                   // Default: Lock out non-hazard inputs when Ignition is OFF
+bool           useLogging               = true;                   // Default: Enable formatted logging
+bool           useMPU                   = true;                   // Default: Enable MPU6050 sensor and telemetry task
+bool           useMPUBrake              = true;                   // Default: Enable accelerometer-based automatic brake lights
+bool           useMPUTurnSignal         = true;                   // Default: Enable gyroscope yaw-based turn signal auto-cancel
+bool           useRunningLights         = true;                   // Default: Running light relay energizes with Ignition ON
+bool           useBrakelights           = true;                   // Default: Enable brake light outputs
+bool           useLightSleep            = true;                   // Default: Enter ESP32 Light Sleep when parked and idle
 
-// MPU6050 filtering & detection thresholds
-float MPU_ACCEL_FILTER_ALPHA     = 0.15;
-float alpha                      = 0.98;
-float MPU_BRAKE_ON_THRESHOLD     = -1.75;
-float MPU_BRAKE_OFF_THRESHOLD    = -0.80;
-uint32_t MPU_BRAKE_CONFIRM_MS    = 120;
-uint32_t MPU_BRAKE_RELEASE_MS    = 250;
-float MPU_EMERGENCY_THRESHOLD    = -5.0;
-uint32_t MPU_EMERGENCY_CONFIRM_MS = 80;
-float YAW_CANCEL_THRESHOLD       = 15.0;
+// ============================================================================
+// 4. Default Runtime Settings
+// ============================================================================
+HazardOffStyle hazardOffStyle           = HAZARD_IGNORE_TURNS;    // Default: Hazards take priority over Left/Right
+uint32_t       comboWindowMs            = 80;                     // Default: 80 ms simultaneous button combo window
+uint32_t       configIgnWindowMs        = 250;                    // Default: 250 ms window after Ignition ON for Config combo
+LogLevel       logLevel                 = LOG_LEVEL_DEBUG;        // Default: Record Error, Warn, Info, and Debug
+LogTarget      logTarget                = LOG_TO_SERIAL;          // Default: Output to Serial monitor
+float          vehicleYDirection        = 1.0f;                   // Default: +Y axis points toward front of vehicle
+uint16_t       mpuCalSamples            = 200;                    // Default: 200 samples (2.0 seconds, range 200..1000)
+float          mpuBrakeOnThreshold      = -2.5f;                  // Default: -2.5 m/s^2 standard brake trigger
+float          mpuBrakeOffThreshold     = -1.0f;                  // Default: -1.0 m/s^2 hysteresis release threshold
+float          mpuEmergencyThreshold    = -6.5f;                  // Default: -6.5 m/s^2 emergency brake strobe trigger
+uint32_t       mpuBrakeConfirmMs        = 120;                    // Default: 120 ms standard brake debounce
+uint32_t       mpuEmergencyConfirmMs    = 80;                     // Default: 80 ms emergency brake debounce
+uint32_t       mpuBrakeReleaseMs        = 250;                    // Default: 250 ms brake release hold delay
+float          mpuYawCancelDeg          = 65.0f;                  // Default: 65.0 degrees turn completion threshold
+uint32_t       mpuTurnResetMs           = 3000;                   // Default: 3.0 sec straight driving resets accumulated turn yaw (0 = off)
+uint32_t       blinkerRateMs            = 400;                    // Default: 400 ms ON / 400 ms OFF blinker rate
+uint32_t       hazardRateMs             = 400;                    // Default: 400 ms ON / 400 ms OFF hazard flash rate
+uint32_t       blinkerShortPressMaxMs   = 500;                    // Default: Tap <= 500 ms triggers short duration
+uint32_t       blinkerMedPressMaxMs     = 5000;                   // Default: Press 501..5000 ms triggers medium duration (>5000 ms = indefinite)
+uint32_t       blinkerShortDurationMs   = 3200;                   // Default: 3.2 sec (4 full blinks @ 400 ms rate)
+uint32_t       blinkerMedDurationMs     = 16000;                  // Default: 16 sec (20 full blinks @ 400 ms rate)
+uint32_t       brakeFlashRateMs         = 100;                    // Default: 100 ms ON / 100 ms OFF initial brake flash
+uint32_t       brakeFlashDurationMs     = 600;                    // Default: Flash for 600 ms then transition to solid brake
+uint32_t       emergencyFlashRateMs     = 60;                     // Default: 60 ms ON / 60 ms OFF rapid emergency strobe
+uint32_t       emergencyFlashDurationMs = 2000;                   // Default: Strobe for 2000 ms then transition to solid brake
+uint8_t        hazardBrakeDutyPercent   = 35;                     // Default: 35% ON / 65% OFF brake modulation while hazards are on
+uint32_t       sleepDelayMs             = 3000;                   // Default: 3.0 sec idle delay before entering Light Sleep
+String         AP_SSID                  = "Vehicle_Light_Config"; // Default: Wi-Fi Access Point SSID for configuration portal
+String         AP_PASS                  = "12345678";             // Default: Wi-Fi Access Point WPA2 password (min 8 chars)
+bool           autoLaunchWebOnIgn       = true;                   // Default: Auto-launch Wi-Fi portal when Ignition turns ON
+uint32_t       portalTimeoutMs          = 300000;                 // Default: 5.0 min (300,000 ms) auto-shutdown timeout (min 180,000 ms)
 
-// Wi-Fi Configuration Portal Settings
-String AP_SSID                   = "Vehicle_Light_Config";
-String AP_PASS                   = "12345678";
-uint32_t PORTAL_TIMEOUT_MS       = 300000;
-
-// ===================================================================================
-// =======================     Runtime & System Globals      =========================
-// ===================================================================================
-WebServer configServer(80);
-uint32_t portalStartTime         = 0;
-
-uint32_t brakeStartTime          = 0;
-bool lastBrakeState              = false;
-volatile bool mpuBrakeActive     = false;
-volatile uint32_t activeTimeout  = 5000;
-
-Adafruit_MPU6050 mpu;
-bool mpuAvailable                = false;
-bool mpuBrakeAvailable           = false;
-
-bool mpuBrakeCandidate           = false;
-bool mpuBrakeReleaseCandidate    = false;
-bool mpuEmergencyCandidate       = false;
-uint32_t mpuBrakeCandidateStart  = 0;
-uint32_t mpuBrakeReleaseStart    = 0;
-uint32_t mpuEmergencyCandidateStart = 0;
-
-float accumulatedYaw             = 0.0;
-bool turnInitiated               = false;
-
-float accelBiasX                 = 0.0;
-float accelBiasY                 = 0.0;
-float accelBiasZ                 = 0.0;
-float gyroBiasX                  = 0.0;
-float gyroBiasY                  = 0.0;
-float gyroBiasZ                  = 0.0;
-float measuredGravity            = 9.81;
-float staticMountPitchRad        = 0.0;
-float staticMountPitchDeg        = 0.0;
-float vehiclePitchRad            = 0.0;
-uint32_t lastUpdateTime          = 0;
-float filteredVehicleAccelY      = 0.0;
-
-// FreeRTOS Event Groups
-EventGroupHandle_t systemEventGroup = NULL;
-
-// FreeRTOS Queues
-QueueHandle_t brakeQueue         = NULL;
-QueueHandle_t turnQueue          = NULL;
-QueueHandle_t hazardQueue        = NULL;
-QueueHandle_t ignitionQueue      = NULL;
-QueueHandle_t hornQueue          = NULL;
-QueueHandle_t turnCancelQueue    = NULL;
-QueueHandle_t calibrationQueue   = NULL;
-QueueHandle_t turnToBrakeQueue   = NULL;
-QueueHandle_t brakeToTurnQueue   = NULL;
-QueueHandle_t brakeToHazardQueue = NULL;
-QueueHandle_t hazardToBrakeQueue = NULL;
-QueueHandle_t turnToHazardQueue  = NULL;
-QueueHandle_t hazardToTurnQueue  = NULL;
-QueueHandle_t otaQueue           = NULL;
-
-// FreeRTOS Task Handles
-TaskHandle_t telemetryHandle     = NULL;
-TaskHandle_t brakeTaskHandle     = NULL;
-TaskHandle_t turnTaskHandle      = NULL;
-TaskHandle_t inputTaskHandle     = NULL;
-TaskHandle_t hazardTaskHandle    = NULL;
-TaskHandle_t hornTaskHandle      = NULL;
-TaskHandle_t webPortalTaskHandle = NULL;
-TaskHandle_t diagnosticsTaskHandle = NULL;
-TaskHandle_t core0WdtHandle      = NULL;
-
-// Global Mode Trackers
-SignalCommand signalMode         = CMD_TURN_OFF;
-SignalCommand brakeMode          = CMD_BRAKE_OFF;
-SignalCommand hazardMode         = CMD_HAZARD_OFF;
-SignalCommand ignitionMode       = CMD_IGNITION_OFF;
-
-// Hardware Button Objects
-Button Left                      = {.value = 18};
-Button Right                     = {.value = 19};
-Button Hazard                    = {.value = 5};
-Button Horn                      = {.value = 16};
-Button Brake                     = {.value = 17};
-Button Ignition                  = {.value = 4};
-Button SpareButton1              = {.value = 2};
-Button SpareButton2              = {.value = 15};
-
-// Hardware Relay Objects
-Relay FrontLeft                  = {.value = 32};
-Relay FrontRight                 = {.value = 33};
-Relay BackLeft                   = {.value = 25};
-Relay BackRight                  = {.value = 26};
-Relay HornRelay                  = {.value = 27};
-Relay SpareRelay1                = {.value = 14};
-Relay SpareRelay2                = {.value = 12};
-Relay SpareRelay3                = {.value = 13};
-
-Button* buttons[NUM_BUTTONS]     = {&Left, &Right, &Hazard, &Horn, &Brake, &Ignition, &SpareButton1, &SpareButton2};
-Relay* relays[NUM_RELAYS]        = {&FrontLeft, &FrontRight, &BackLeft, &BackRight, &HornRelay, &SpareRelay1, &SpareRelay2, &SpareRelay3};

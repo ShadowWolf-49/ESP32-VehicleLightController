@@ -1,0 +1,55 @@
+# Changelog
+
+# Changelog
+
+All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are documented in this file.
+
+## - 2026-12-03
+
+*Upgraded from **V0.8.6** to **V1.0.0**.*
+
+### Architecture & Codebase Refactoring
+* **Modular C++ Controller Architecture:** Replaced global variables, raw FreeRTOS handles, and `.h` headers (`relays.h`, `config.h`, `inputs.h`, `mpu_sensor.h`, `storage.h`, `supervisor.h`, `web_portal.h`) from V0.8.6 with encapsulated, `#pragma once` C++ controller interfaces (`config.hpp`, `storage.hpp`, `inputs.hpp`, `mpu_sensor.hpp`, `outputs.hpp`, `dispatcher.hpp`, `supervisor.hpp`, `logging.hpp`, and `web_portal.hpp`).
+* **Centralized Event Dispatcher (`dispatcher.hpp/.cpp`):** Introduced a dedicated Core 1 event consumer (`event_ctrl_task`) that routes all button, switch, ignition, calibration, and MPU6050 events through a single FreeRTOS queue (`ButtonEvent`) instead of scattered cross-task queue overwrites.
+* **Inverted Dual-Core Task Pinning:**
+  * **Core 1 (`APP_CPU`):** Runs high-priority real-time inputs (`btn_ctrl_task`), MPU6050 sensor fusion (`mpu_telem_task`), central event routing (`event_ctrl_task`), and power/Light-Sleep supervision (`supervisor_task`).
+  * **Core 0 (`PRO_CPU`):** Runs all 5 dedicated lighting/relay tasks (`blinker_task`, `hazard_task`, `brake_task`, `horn_task`, `ignition_task`), asynchronous logging (`log_worker_task`), the captive Wi-Fi web portal (`web_portal_task`), and the Core 0 Watchdog heartbeat (`core0_wdt_task`).
+* **Lock-Free Mailboxes & Mutexes:** Replaced `volatile` globals and `vTaskSuspend()`/`vTaskResume()` task manipulation with 1-item FreeRTOS mailboxes (`xQueueOverwrite` / `xQueuePeek`) and dedicated mutexes (`s_gpioMutex`, `s_brakeCmdMutex`, `s_portalMutex`, `s_sleepMutex`, `s_bufferMutex`).
+* **Reclaimed `loopTask` Memory:** Deleted Arduino's default `loop()` task (`vTaskDelete(nullptr)`) after `setup()` completes to reclaim 8 KB of heap RAM.
+
+### Added
+* **Dedicated Running Lights (DRL) Subsystem (`OutRunning` on `GPIO 27`):** Added `useRunningLights` toggle and `ignition_task` so running lights energize automatically whenever Ignition is ON.
+* **Configurable Hazard Override Behavior (`hazardOffStyle`):** Added 3 selectable modes when pressing Left or Right during active Hazards: `1` (Ignore Turns), `2` (Switch to Turn), or `3` (Cancel All Off).
+* **Straight-Line Turn Yaw Reset (`mpuTurnResetMs`):** Added configurable straight-driving timer (`3000 ms` default) that resets accumulated turn yaw if the vehicle straightens out before completing a corner.
+* **Asynchronous Logger & 30-Line RAM Ring Buffer (`logging.hpp/.cpp`):** Replaced blocking `Serial.printf` calls with a non-blocking FreeRTOS log queue (`sysLog.error/warn/info/debug`) supporting Serial-only, 30-entry RAM ring buffer, or combined output.
+* **Live Ring-Buffer Log Viewer (`/logs`):** Added a conditional **Live Logs** page and `/logs-data` / `/logs-clear` endpoints in the Web Portal when buffer logging is active.
+* **Configurable Light Sleep Delay & Auto-Launch Controls:** Added `useLightSleep` (`true` default), `sleepDelayMs` (`3000 ms` default), `useIgnition` (`true` default), and `autoLaunchWebOnIgn` (`true` default) to NVS (`"VLC_Cfg"`) and the Web Portal.
+* **Per-Task FreeRTOS Stack Diagnostics:** Replaced periodic 5-second Serial stack dumps (`systemDiagnosticsTask`) with on-demand `stackWordsRemaining()` reporting across all 12 tasks on Core 0 and Core 1 inside `/diagnostics`.
+
+### Changed
+* **Hardware Output Pinout Reassignment (`config.cpp`):**
+  * Moved **Horn** from `GPIO 27` (`HornRelay`) to `GPIO 14` (`OutHorn`) and assigned `GPIO 27` to **Running Lights** (`OutRunning`).
+  * Enabled `GPIO_MODE_INPUT_OUTPUT` on all 6 active output pins so `getDiagState()` reads back live physical pin states accurately.
+* **Input Driver Refactor (`inputs.hpp/.cpp`):**
+  * Replaced `digitalRead` inside the ISR with an `IRAM_ATTR` edge-triggered interrupt (`onButtonIsr`) that disables bounce interrupts immediately and wakes `btn_ctrl_task` via `vTaskNotifyGiveFromISR`.
+  * Added `configIgnWindowMs` (`250 ms` default) grace window at Ignition ON for the `Left + Right + Hazard` calibration combo, and changed the Web Portal combo to `Horn + Hazard` (`kComboEnableWeb`).
+* **Lighting & Hazard Modulation Tuning (`config.cpp` & `outputs.cpp`):**
+  * Separated `hazardRateMs` (`400 ms`) from `blinkerRateMs` (`400 ms`).
+  * Updated 3-tier turn signal defaults: `blinkerShortPressMaxMs` (`500 ms` -> `3200 ms` run), `blinkerMedPressMaxMs` (`5000 ms` -> `16000 ms` run), and `> 5000 ms` for indefinite latch.
+  * Updated brake flash defaults (`brakeFlashRateMs = 100 ms`, `brakeFlashDurationMs = 600 ms`, `emergencyFlashRateMs = 60 ms`, `emergencyFlashDurationMs = 2000 ms`) and switched Hazard+Brake blending to `50 Hz` (`20 ms` period) PWM at `hazardBrakeDutyPercent = 35%`.
+* **MPU6050 Calibration & Threshold Defaults (`config.cpp` & `mpu_sensor.cpp`):**
+  * Changed calibration from blocking the calling task to asynchronous background execution inside `mpu_telem_task` (`mpuSensor.calibrate()`).
+  * Updated defaults: `mpuCalSamples = 200` (clamped `200..1000`), `mpuBrakeOnThreshold = -2.5 m/s²`, `mpuBrakeOffThreshold = -1.0 m/s²`, `mpuEmergencyThreshold = -6.5 m/s²`, and `mpuYawCancelDeg = 65.0°`.
+* **NVS Storage & Portal Timeout (`storage.cpp` & `web_portal.cpp`):**
+  * Renamed NVS configuration namespace from `"SysConfig"` (31 settings) to `"VLC_Cfg"` (39 settings) with factory-default snapshot capture on first boot.
+  * Raised minimum portal timeout (`kMinPortalTimeoutMs`) from `60,000 ms` to `180,000 ms` (`180 s`) and protected active OTA uploads (`s_otaInProgress`) from early shutdown on Ignition OFF.
+* **Light Sleep & Watchdog Supervisor (`supervisor.hpp/.cpp`):**
+  * Replaced task suspension (`vTaskSuspend`) during Light Sleep and OTA with clean `inputs.prepareForSleep()` / `resumeFromSleep()` handshakes and `outputs.allOff()`.
+  * Kept the system awake in **Profile 2** while the Web Portal is active (`webPortal.isRunning()`) and added `esp_task_wdt_reconfigure()` compatibility for ESP-IDF 5.x / Arduino Core 3.x.
+
+### Removed
+* Removed `systemDiagnosticsTask` periodic Serial printing task (`diagnosticsOn` flag) in favor of on-demand web diagnostics.
+* Removed unused `SpareButton1` (`GPIO 2`), `SpareButton2` (`GPIO 15`), `SpareRelay2` (`GPIO 12`), `SpareRelay3` (`GPIO 13`), and onboard `ledPin` (`GPIO 23`) from active GPIO initialization.
+
+## - Baseline Pre-Release
+* Initial dual-core implementation (`relays.h`, `config.h`, `inputs.h`, `mpu_sensor.h`, `storage.h`, `supervisor.h`, `web_portal.h`) with Core 0 relay tasks, Core 1 input/MPU/portal tasks, `"SysConfig"` NVS storage, and captive OTA web server.

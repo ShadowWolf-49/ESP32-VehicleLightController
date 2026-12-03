@@ -1,356 +1,534 @@
-#include "inputs.h"
-#include "web_portal.h"
-#include <esp_task_wdt.h>
-/**
-  * @brief High-speed IRAM-resident Interrupt Service Routine (ISR).
-  * Captures clean, edge-triggered mechanical voltage state drops instantly 
-  * and passes atomic input changes down to Core 1 tracking registers.
-  * 
-  * @param arg Untyped raw block parameter containing the target structural Button address.
-  */
-void IRAM_ATTR buttonISR(void* arg) {
-  // Cast raw block parameter back to a structural volatile pointer
-  volatile Button* btn = (volatile Button*)arg;
-  
-  // Convert native 64-bit microsecond counter directly to millisecond base ticks
-  uint32_t now = esp_timer_get_time() / 1000;
+#include "inputs.hpp"
+#include "logging.hpp"
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
-  // --- 1. HARDWARE SWITCH DEBOUNCE INTERLOCK ---
-  // Early exit if the incoming edge falls within the rapid lockout bounce frame window
-  if (now - btn->lastEdgeTime < DEBOUNCE_LOCKOUT) {
-    return;
-  }
-      btn->lastEdgeTime = now;
+namespace {
+    constexpr const char* TAG = "INPUTS";
 
-  // --- 2. ATOMIC EDGE BOUNDARY STATE TRACKING ---
-  // Only update isPressed here; keep press/hold state tracking exclusively on Core 1
-  if (digitalRead(btn->value) == LOW) {
-    if (!btn->isPressed) {
-      btn->isPressed = true;
-    }
-  } else {
-    if (btn->isPressed) {
-      btn->isPressed = false;
-    }
-  }
-}
-/**
-  * @brief Processes mechanical brake pedal switch inputs on Core 1 for low-latency override.
-  * Evaluates raw hardware rising/falling edge transitions to align software tracking registers 
-  * and dispatch synchronized priority state instructions to the Core 0 flasher engine.
-  */
-void detectBrakePedal() {
-  
-  // --- 1. RISING-EDGE TRANSITION: Physical human brake pedal strike detected ---
-  if (Brake.isPressed && !lastBrakeState) {
-    lastBrakeState = true; // Lock edge-detection state tracking latch
-    
-    // Force background telemetry metrics to align seamlessly with manual human overrides
-    mpuBrakeActive    = true; 
-    mpuBrakeCandidate = false;
+    // ========================================================================
+    // 1. Module-Private State, Plain Enums & 1-Item FreeRTOS Mailboxes
+    // ========================================================================
+    enum State : uint8_t {
+        STATE_IDLE,           // No momentary buttons pressed
+        STATE_DEBOUNCE_COMBO, // Waiting up to comboWindowMs to detect multi-button combinations
+        STATE_SINGLE_ACTIVE,  // Tracking a single held button (Left, Right, or Horn) until release
+        STATE_COMBO_LOCKED    // Event already fired; ignoring remaining buttons until all release
+    };
 
-    // EDGE PROTECTION: Suppress queue dispatch if the system profile is already broadcasting active braking
-    if (brakeMode != CMD_BRAKE && brakeMode != CMD_EMERGENCY_BRAKE) {
-      brakeMode = CMD_BRAKE;
-      xQueueOverwrite(brakeQueue, &brakeMode); // Instantly dispatch standard command packet to Core 0
-      Serial.println("[MANUAL] Mechanical brake pedal engaged. Sending priority trigger.");
+    // Tracks which directional/hazard signal is currently active for toggle/cancel logic
+    enum SignalState : uint8_t {
+        SIG_OFF,    // All turn signals and hazards are currently off
+        SIG_LEFT,   // Left turn signal is currently active
+        SIG_RIGHT,  // Right turn signal is currently active
+        SIG_HAZARD  // Hazard lights are currently active
+    };
+
+    QueueHandle_t     s_queue          = nullptr; // FreeRTOS event queue holding pending ButtonEvent items
+    QueueHandle_t     s_signalMailbox  = nullptr; // 1-item mailbox storing current SignalState
+    QueueHandle_t     s_brakeMailbox   = nullptr; // 1-item mailbox storing physical brake switch state (bool)
+    SemaphoreHandle_t s_sleepMutex     = nullptr; // Mutex protecting task/ISR state during Light Sleep transition
+    TaskHandle_t      s_taskHandle     = nullptr; // Handle to the background button polling task
+    bool              s_inLightSleep   = false;   // True while ESP32 is preparing for or inside Light Sleep
+
+    // ========================================================================
+    // 2. Thread-Safe Mailbox & Hardware Helpers
+    // ========================================================================
+
+    SignalState getActiveSignal() {
+        SignalState sig = SIG_OFF;
+        if (s_signalMailbox != nullptr) {
+            xQueuePeek(s_signalMailbox, &sig, 0);
+        }
+        return sig;
     }
-  } 
-  
-  // --- 2. FALLING-EDGE TRANSITION: Physical human brake pedal release detected ---
-  else if (!Brake.isPressed && lastBrakeState) {
-    lastBrakeState = false; // Relinquish edge-detection state tracking latch
-    
+
+    void setActiveSignal(SignalState sig) {
+        if (s_signalMailbox != nullptr) {
+            xQueueOverwrite(s_signalMailbox, &sig);
+        }
+    }
+
+    void setPhysicalBrake(bool pressed) {
+        if (s_brakeMailbox != nullptr) {
+            xQueueOverwrite(s_brakeMailbox, &pressed);
+        }
+    }
+
     /**
-    * HYSTERESIS COHESION VERIFICATION:
-    * Only send a termination instruction if the automated background MPU tracking profile 
-    * is not actively enforcing a kinetic deceleration lighting command. If telemetry still 
-    * registers heavy g-forces, handoff execution cleanly back to the automated engine.
-    */
-    if (!mpuBrakeActive) {
-      if (brakeMode != CMD_BRAKE_OFF) {
-        brakeMode = CMD_BRAKE_OFF;
-        xQueueOverwrite(brakeQueue, &brakeMode); // Discharging stop command packet downstream
-        Serial.println("[MANUAL] Mechanical brake pedal released. Returning arrays to idle.");
-      }
-    } else {
-      Serial.println("[MANUAL] Pedal released, but dynamic vehicle telemetry maintains active braking.");
-    }
-  }
-}
-/**
-  * @brief Scans and processes human button interaction layers on Core 1 for turn signals.
-  * Evaluates raw hardware edge boundaries to differentiate micro-clicks, mid-range holds, 
-  * and persistent latch duration holds to mount multi-tiered expiration timeouts.
-  */
-void processTurnSignalButtons() {
-  uint32_t now = millis();
-  
-  static bool wasPressed[2]     = {false, false};
-  static bool pressTracked[2]   = {false, false};
-  static uint32_t pressStart[2] = {0, 0};
-
-  // Parallel structural translation maps pairing physical addresses to state directives
-  Button* turnButtons[2]       = {&Left, &Right};
-  SignalCommand triggerCmds[2] = {CMD_LEFT, CMD_RIGHT};
-
-  // --- 0. CHECK FOR CORE 0 TIMEOUT CANCELLATIONS ---
-  SignalCommand cancelCmd;
-  if (xQueueReceive(turnCancelQueue, &cancelCmd, 0) == pdTRUE) {
-    if (cancelCmd == CMD_TURN_OFF) {
-      signalMode = CMD_TURN_OFF;
-      Serial.println("[INPUT] Synced signalMode to OFF from Core 0 timeout");
-    }
-  }
-
-  // Iterate symmetrically over independent signaling channels
-  for (int i = 0; i < 2; i++) {
-    bool isPressed    = turnButtons[i]->isPressed;
-    SignalCommand cmd = triggerCmds[i];
-
-    // --- 1. RISING-EDGE DETECTION: Capture initial mechanical switch compression ---
-    if (isPressed && !wasPressed[i]) {
-      wasPressed[i]   = true;
-      pressTracked[i] = true;
-      pressStart[i]   = now;
-    }
-
-    // --- 2. FALLING-EDGE DETECTION: Capture structural switch decompression/release ---
-    else if (!isPressed && wasPressed[i]) {
-      wasPressed[i] = false;
-      
-      // Ignore releases that were not preceded by a clean Core 1 press
-      if (!pressTracked[i]) {
-        continue;
-      }
-      pressTracked[i] = false;
-
-      uint32_t holdTime = now - pressStart[i];
-      SignalCommand nextSignalMode = signalMode;
-
-      // TRACK OVERRIDE OR TOGGLE DEACTIVATION (MANUAL DOUBLE-PRESS CANCEL)
-      // If a driver taps an already active indicator track, interpret it as an abort command
-      if (signalMode == cmd) {
-        nextSignalMode = CMD_TURN_OFF;
-      } else {
-        // PROFILE LEVEL A: Long Hold Profile (Infinite interlock window - e.g., structural breakdown or staging)
-        if (holdTime >= HoldDurationInfinite) {
-          activeTimeout = 0xFFFFFFFF; 
-          Serial.println("[INPUT] Turn signal button persistent long hold registered. Latching infinite timeline.");
-        } 
-        // PROFILE LEVEL B: Medium Hold Profile (Standard geometric cross-street intersection cornering window)
-        else if (holdTime >= HoldDurationTurning) {
-          activeTimeout = FlashDurationTurning; 
-          Serial.println("[INPUT] Turn signal button intersection hold registered. Latching 20s timeline.");
-        } 
-        // PROFILE LEVEL C: Short Tap Profile (High-speed vehicle tactical highway lane-change window)
-        else {
-          activeTimeout = DurationLaneChange; 
-          Serial.println("[INPUT] Turn signal button micro-click registered. Latching 5s lane-change timeline.");
+     * @brief Enables or disables hardware interrupts on all configured button pins.
+     */
+    void setInterruptsEnabled(bool enable) {
+        for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+            const auto pin = static_cast<gpio_num_t>(buttons[i]->value);
+            if (enable) {
+                gpio_intr_enable(pin);
+            } else {
+                gpio_intr_disable(pin);
+            }
         }
-        
-        nextSignalMode = cmd;
-      }
+    }
 
-      // --- 3. EDGE-GATED STATE SYNCHRONIZATION ---
-      // Only commit modifications and dispatch queue packets if a genuine state alteration occurs
-      if (nextSignalMode != signalMode) {
-        signalMode = nextSignalMode;
-
-        // Reset MPU yaw tracking immediately so direct Left <-> Right switches
-        // do not carry over accumulated angle from the previous turn direction
-        accumulatedYaw = 0.0;
-        turnInitiated  = false;
-
-        // Flush any stale timeout cancellation from a previous turn cycle so it cannot
-        // race with a manual double-tap or immediately cancel a newly activated turn
-        if (turnCancelQueue != NULL) {
-          xQueueReset(turnCancelQueue);
+    /**
+     * @brief GPIO Interrupt Service Routine (ISR).
+     *
+     * Marked with IRAM_ATTR so it executes from internal Instruction RAM.
+     * Disables interrupts on all button pins immediately to prevent mechanical
+     * contact bounce from flooding the CPU, then wakes the worker task.
+     */
+    void IRAM_ATTR onButtonIsr(void* arg) {
+        for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+            gpio_intr_disable(static_cast<gpio_num_t>(buttons[i]->value));
         }
 
-        xQueueOverwrite(turnQueue, &signalMode); // Dispatch master state command packet to Core 0
-        
-        Serial.print("[INPUT] Turn signal engine state migration committed. Target Mode ID: ");
-        Serial.println(signalMode == CMD_TURN_OFF ? "OFF" : (signalMode == CMD_LEFT ? "LEFT" : "RIGHT"));
-      }
+        BaseType_t higherPriorityTaskWoken = pdFALSE;
+        vTaskNotifyGiveFromISR(s_taskHandle, &higherPriorityTaskWoken);
+        portYIELD_FROM_ISR(higherPriorityTaskWoken);
     }
-  }
+
+    /**
+     * @brief Reads all configured GPIOs and returns a bitmask of active inputs.
+     */
+    uint8_t readButtonsMask() {
+        const int activeLevel = kActiveLowButtons ? 0 : 1;
+        uint8_t mask = 0;
+
+        for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+            if (gpio_get_level(static_cast<gpio_num_t>(buttons[i]->value)) == activeLevel) {
+                mask |= (1 << i);
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * @brief Packages an EventType and duration into a ButtonEvent and sends it to the queue.
+     */
+    void sendEvent(EventType type, uint32_t durationMs = 0) {
+        const ButtonEvent evt{type, durationMs};
+        // Non-blocking send (0 ticks) so input polling never stalls if consumer lags
+        if (xQueueSend(s_queue, &evt, 0) != pdTRUE) {
+            sysLog.warn(TAG, "Queue full! Dropped event ID: %u", static_cast<unsigned>(type));
+        }
+    }
+
+    // ========================================================================
+    // 3. Directional Turn Signal & Hazard Override Logic
+    // ========================================================================
+
+    /**
+     * @brief Handles Left or Right button presses, applying hazardOffStyle rules
+     *        when Hazards are active and toggling off (CMD_OFF) if already active.
+     */
+    void handleDirectionalPress(bool isLeft, bool isQuickTap, uint32_t durationMs, State& outNextState) {
+        const SignalState targetSignal  = isLeft ? SIG_LEFT : SIG_RIGHT;
+        const SignalState currentSignal = getActiveSignal();
+        const EventType pressCmd        = isLeft ? CMD_LEFT : CMD_RIGHT;
+        const EventType timeCmd         = isLeft ? CMD_LEFT_TIME : CMD_RIGHT_TIME;
+
+        // 1. Check hazard override behavior if Hazards are currently active
+        if (currentSignal == SIG_HAZARD) {
+            if (hazardOffStyle == HAZARD_IGNORE_TURNS) {
+                // Option 1: Ignore Left/Right while Hazards are on
+                outNextState = isQuickTap ? STATE_IDLE : STATE_COMBO_LOCKED;
+                return;
+            } 
+            else if (hazardOffStyle == HAZARD_CANCEL_ALL_OFF) {
+                // Option 3: Cancel Hazards and turn all signals off
+                setActiveSignal(SIG_OFF);
+                sendEvent(CMD_OFF);
+                outNextState = isQuickTap ? STATE_IDLE : STATE_COMBO_LOCKED;
+                return;
+            }
+            // HAZARD_SWITCH_TO_TURN: Fall through to override Hazards with the turn signal
+        }
+
+        // 2. Pressing the same directional button that is already active cancels it
+        if (currentSignal == targetSignal) {
+            setActiveSignal(SIG_OFF);
+            sendEvent(CMD_OFF);
+            outNextState = isQuickTap ? STATE_IDLE : STATE_COMBO_LOCKED;
+            return;
+        }
+
+        // 3. Activate the requested turn signal
+        setActiveSignal(targetSignal);
+        sendEvent(pressCmd);
+
+        if (isQuickTap) {
+            // Button was already released inside the combo window: send duration now
+            sendEvent(timeCmd, durationMs);
+            outNextState = STATE_IDLE;
+        } else {
+            // Button is still held down: transition to STATE_SINGLE_ACTIVE to measure release duration
+            outNextState = STATE_SINGLE_ACTIVE;
+        }
+    }
+    // ========================================================================
+    // 4. Main Button Processing Task (State Machine)
+    // ========================================================================
+
+    void runTaskLoop(void* arg) {
+        uint8_t prevStateSwitch   = 0;
+        TickType_t ignitionOnTick = 0;
+
+        while (true) {
+            // Sleep indefinitely (0% CPU usage) until woken by onButtonIsr()
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+            if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (s_inLightSleep) {
+                    xSemaphoreGive(s_sleepMutex);
+                    continue;
+                }
+                xSemaphoreGive(s_sleepMutex);
+            }
+
+            uint8_t current = readButtonsMask();
+
+            // Glitch filter: if the pin already returned to idle, ignore noise spike
+            if (current == 0 && prevStateSwitch == 0) {
+                if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    if (!s_inLightSleep) {
+                        setInterruptsEnabled(true);
+                    }
+                    xSemaphoreGive(s_sleepMutex);
+                }
+                continue;
+            }
+
+            State state = STATE_IDLE;
+            uint8_t trackedMomentary = 0;
+            TickType_t pressStartTick = 0;
+
+            // Active polling loop: runs at kPollIntervalMs while any input is active
+            while (current != 0 || prevStateSwitch != 0 || state != STATE_IDLE) {
+                const TickType_t now = xTaskGetTickCount();
+
+                // ------------------------------------------------------------
+                // Part A: Maintained Switches (Ignition & Brake)
+                // ------------------------------------------------------------
+                const uint8_t rawStateSwitch = current & kStateSwitchMask;
+                const bool isIgnitionOn      = (rawStateSwitch & kMaskIgnition) != 0;
+
+                // When useIgnition is true and Ignition is OFF, mask out Brake so it is
+                // blocked while OFF and triggers cleanly if held when Ignition turns ON.
+                const uint8_t effectiveStateSwitch = (!useIgnition || isIgnitionOn)
+                                                         ? rawStateSwitch
+                                                         : (rawStateSwitch & ~kMaskBrake);
+
+                const uint8_t changedSwitch = effectiveStateSwitch ^ prevStateSwitch;
+
+                if (changedSwitch & kMaskIgnition) {
+                    if (isIgnitionOn) {
+                        ignitionOnTick = now;
+                        sendEvent(CMD_IGNITION_ON);
+
+                        // Fire CMD_CONFIG immediately if Left+Right+Hazard are already held at turn-on
+                        if (useIgnition && ((current & kMomentaryMask) == kComboConfig)) {
+                            sendEvent(CMD_CONFIG);
+                            trackedMomentary = kComboConfig;
+                            state = STATE_COMBO_LOCKED;
+                        }
+                    } else {
+                        sendEvent(CMD_IGNITION_OFF);
+                        // Cancel active Left/Right blinker when Ignition turns OFF (keep Hazards)
+                        if (useIgnition && getActiveSignal() != SIG_HAZARD) {
+                            setActiveSignal(SIG_OFF);
+                        }
+                    }
+                }
+
+                if (changedSwitch & kMaskBrake) {
+                    const bool brakeEngaged = (effectiveStateSwitch & kMaskBrake) != 0;
+                    setPhysicalBrake(brakeEngaged);
+                    sendEvent(brakeEngaged ? CMD_BRAKE_ON : CMD_BRAKE_OFF);
+                }
+
+                prevStateSwitch = effectiveStateSwitch;
+
+                // ------------------------------------------------------------
+                // Part B: Momentary Buttons & Combos State Machine
+                // ------------------------------------------------------------
+                const uint8_t rawMomentary  = current & kMomentaryMask;
+                // When useIgnition is true and Ignition is OFF, allow ONLY the Hazard button
+                const uint8_t allowedMask   = (!useIgnition || isIgnitionOn) ? kMomentaryMask : kMaskHazard;
+                const uint8_t currMomentary = current & allowedMask;
+
+                switch (state) {
+                    // --------------------------------------------------------
+                    // STATE 1: Waiting for initial momentary button press
+                    // --------------------------------------------------------
+                    case STATE_IDLE:
+                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~kMaskHazard) != 0) {
+                            // Block Horn+Hazard (CMD_WEB) and other buttons while Ignition is OFF
+                            state = STATE_COMBO_LOCKED;
+                        } else if (currMomentary != 0) {
+                            trackedMomentary = currMomentary;
+                            pressStartTick   = now;
+                            state            = STATE_DEBOUNCE_COMBO;
+                        }
+                        break;
+
+                    // --------------------------------------------------------
+                    // STATE 2: Wait up to comboWindowMs to detect multi-button combos
+                    // --------------------------------------------------------
+                    case STATE_DEBOUNCE_COMBO: {
+                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~kMaskHazard) != 0) {
+                            state = STATE_COMBO_LOCKED;
+                            break;
+                        }
+                        trackedMomentary |= currMomentary;
+
+                        // Extend combo window to configIgnWindowMs right after Ignition ON
+                        // if held buttons are part of Left + Right + Hazard
+                        const bool inIgnConfigGrace = useIgnition && isIgnitionOn &&
+                            (pdTICKS_TO_MS(now - ignitionOnTick) <= configIgnWindowMs) &&
+                            ((trackedMomentary & ~kComboConfig) == 0);
+
+                        const uint32_t effectiveComboWindowMs =
+                            (inIgnConfigGrace && configIgnWindowMs > comboWindowMs)
+                                ? configIgnWindowMs
+                                : comboWindowMs;
+
+                        if (trackedMomentary == kComboConfig) {
+                            // When useIgnition is true, CMD_CONFIG is only permitted at Ignition turn-on
+                            const bool allowConfig = !useIgnition ||
+                                (isIgnitionOn && (pdTICKS_TO_MS(now - ignitionOnTick) <= configIgnWindowMs));
+
+                            if (allowConfig) {
+                                sendEvent(CMD_CONFIG);
+                            }
+                            state = STATE_COMBO_LOCKED;
+                        } 
+                        else if (trackedMomentary == kComboEnableWeb) {
+                            sendEvent(CMD_WEB);
+                            state = STATE_COMBO_LOCKED;
+                        } 
+                        else if (currMomentary == 0) {
+                            // Quick tap: released before comboWindowMs expired
+                            const uint32_t duration = pdTICKS_TO_MS(now - pressStartTick);
+
+                            if (trackedMomentary == kMaskLeft) {
+                                handleDirectionalPress(true, true, duration, state);
+                            } else if (trackedMomentary == kMaskRight) {
+                                handleDirectionalPress(false, true, duration, state);
+                            } else if (trackedMomentary == kMaskHazard) {
+                                if (getActiveSignal() == SIG_HAZARD) {
+                                    setActiveSignal(SIG_OFF);
+                                    sendEvent(CMD_OFF);
+                                } else {
+                                    setActiveSignal(SIG_HAZARD);
+                                    sendEvent(CMD_HAZARD_ON);
+                                }
+                                state = STATE_IDLE;
+                            } else if (trackedMomentary == kMaskHorn) {
+                                sendEvent(CMD_HORN_ON);
+                                sendEvent(CMD_HORN_OFF);
+                                state = STATE_IDLE;
+                            } else {
+                                state = STATE_IDLE;
+                            }
+                        } 
+                        else if (pdTICKS_TO_MS(now - pressStartTick) >= effectiveComboWindowMs) {
+                            // Combo window expired: commit to single button
+                            if (trackedMomentary == kMaskLeft) {
+                                handleDirectionalPress(true, false, 0, state);
+                            } else if (trackedMomentary == kMaskRight) {
+                                handleDirectionalPress(false, false, 0, state);
+                            } else if (trackedMomentary == kMaskHazard) {
+                                if (getActiveSignal() == SIG_HAZARD) {
+                                    setActiveSignal(SIG_OFF);
+                                    sendEvent(CMD_OFF);
+                                } else {
+                                    setActiveSignal(SIG_HAZARD);
+                                    sendEvent(CMD_HAZARD_ON);
+                                }
+                                state = STATE_COMBO_LOCKED;
+                            } else if (trackedMomentary == kMaskHorn) {
+                                sendEvent(CMD_HORN_ON);
+                                state = STATE_SINGLE_ACTIVE;
+                            } else {
+                                // Unrecognized multi-button press: ignore until released
+                                state = STATE_COMBO_LOCKED;
+                            }
+                        }
+                        break;
+                    }
+                    // --------------------------------------------------------
+                    // STATE 3: Single button held; wait for release to send time/off
+                    // --------------------------------------------------------
+                    case STATE_SINGLE_ACTIVE:
+                        if ((currMomentary & trackedMomentary) == 0) {
+                            const uint32_t duration = pdTICKS_TO_MS(now - pressStartTick);
+
+                            if (trackedMomentary == kMaskLeft) {
+                                sendEvent(CMD_LEFT_TIME, duration);
+                            } else if (trackedMomentary == kMaskRight) {
+                                sendEvent(CMD_RIGHT_TIME, duration);
+                            } else if (trackedMomentary == kMaskHorn) {
+                                sendEvent(CMD_HORN_OFF);
+                            }
+
+                            state = (currMomentary == 0) ? STATE_IDLE : STATE_COMBO_LOCKED;
+                        }
+                        break;
+
+                    // --------------------------------------------------------
+                    // STATE 4: Suppress events until all momentary buttons release
+                    // --------------------------------------------------------
+                    case STATE_COMBO_LOCKED:
+                        if ((current & kMomentaryMask) == 0) {
+                            state = STATE_IDLE;
+                        }
+                        break;
+                }
+
+                vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
+                current = readButtonsMask();
+            }
+
+            // All switches/buttons are idle: re-arm hardware interrupts before sleeping
+            if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (!s_inLightSleep) {
+                    setInterruptsEnabled(true);
+                }
+                xSemaphoreGive(s_sleepMutex);
+            }
+        }
+    }
+
+} // namespace
+
+// ============================================================================
+// 5. Public InputController Interface (Global Instance)
+// ============================================================================
+InputController inputs;
+
+esp_err_t InputController::begin(UBaseType_t queueLength, UBaseType_t taskPriority, uint32_t stackSize, BaseType_t coreId) const {
+    // 1. Create the FreeRTOS event queue and 1-item state mailboxes
+    s_queue         = xQueueCreate(queueLength, sizeof(ButtonEvent));
+    s_signalMailbox = xQueueCreate(1, sizeof(SignalState));
+    s_brakeMailbox  = xQueueCreate(1, sizeof(bool));
+    s_sleepMutex    = xSemaphoreCreateMutex();
+
+    if (s_queue == nullptr || s_signalMailbox == nullptr || s_brakeMailbox == nullptr || s_sleepMutex == nullptr) {
+        sysLog.error(TAG, "Failed to create FreeRTOS queues/mailboxes");
+        return ESP_ERR_NO_MEM;
+    }
+
+    setActiveSignal(SIG_OFF);
+    setPhysicalBrake(false);
+
+    // 2. Create the background worker task BEFORE enabling GPIO interrupts so
+    //    s_taskHandle is guaranteed to be valid if an interrupt fires immediately.
+    BaseType_t res = xTaskCreatePinnedToCore(&runTaskLoop, "btn_ctrl_task", stackSize, nullptr, taskPriority, &s_taskHandle, coreId);
+    if (res != pdPASS) {
+        sysLog.error(TAG, "Failed to create button task");
+        return ESP_ERR_NO_MEM;
+    }
+
+    // 3. Build a 64-bit GPIO mask from all configured Button objects
+    uint64_t pinBitMask = 0;
+    for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+        pinBitMask |= (1ULL << buttons[i]->value);
+    }
+
+    // 4. Configure all button pins with the active edge and internal pull resistors
+    gpio_config_t ioConf = {};
+    ioConf.intr_type    = kActiveLowButtons ? GPIO_INTR_NEGEDGE : GPIO_INTR_POSEDGE;
+    ioConf.mode         = GPIO_MODE_INPUT;
+    ioConf.pin_bit_mask = pinBitMask;
+    ioConf.pull_down_en = (!kActiveLowButtons && kEnableInternalPullups) ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
+    ioConf.pull_up_en   = (kActiveLowButtons && kEnableInternalPullups) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+
+    esp_err_t err = gpio_config(&ioConf);
+    if (err != ESP_OK) {
+        sysLog.error(TAG, "gpio_config failed: %d", err);
+        return err;
+    }
+
+    // 5. Install GPIO ISR service with ESP_INTR_FLAG_IRAM so interrupts remain
+    //    active even when Flash cache is disabled (e.g., NVS writes or OTA).
+    err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        sysLog.error(TAG, "gpio_install_isr_service failed: %d", err);
+        return err;
+    }
+
+    // 6. Attach the IRAM ISR handler to each configured button pin
+    for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+        const auto pin = static_cast<gpio_num_t>(buttons[i]->value);
+        err = gpio_isr_handler_add(pin, &onButtonIsr, nullptr);
+        if (err != ESP_OK) {
+            sysLog.error(TAG, "Failed to attach ISR on GPIO %u: %d", pin, err);
+            return err;
+        }
+    }
+
+    // 7. Boot-time check: wake the task immediately if Ignition or any button is already active
+    if (readButtonsMask() != 0) {
+        xTaskNotifyGive(s_taskHandle);
+    }
+
+    sysLog.info(TAG, "Initialized (%u inputs on Core %d)", NUM_BUTTONS, coreId);
+    return ESP_OK;
 }
-/**
-  * @brief Scans and processes human switch inputs on Core 1 for hazard warnings.
-  * Evaluates physical toggle latch edge transitions to align software tracking 
-  * registers and dispatch synchronized state instructions to the Core 0 hazard engine.
-  */
-void processHazardButton() {
-  static bool wasPressed      = false;
-  static bool comboSuppressed = false;
 
-  bool isPressed = Hazard.isPressed;
-
-  // Sync local edge tracker if supervisor already latched CMD_HAZARD on Light Sleep wake
-  if (hazardMode == CMD_HAZARD && isPressed && !wasPressed) {
-    wasPressed = true;
-    return;
-  }
-
-  // Guard: If Hazard + Horn portal combo is held (when ignition interlock is off),
-  // cancel any hazard activation caused by the initial press and ignore until release.
-  if (!useIgnitionInterlock && isPressed && Horn.isPressed) {
-    if (!comboSuppressed) {
-      comboSuppressed = true;
-      if (hazardMode == CMD_HAZARD) {
-        hazardMode = CMD_HAZARD_OFF;
-        xQueueOverwrite(hazardQueue, &hazardMode);
-      }
-    }
-    wasPressed = true;
-    return;
-  }
-
-  // Rising edge: Toggle hazard immediately on button press (matches automotive feel)
-  if (isPressed && !wasPressed) {
-    wasPressed = true;
-    if (!comboSuppressed) {
-      hazardMode = (hazardMode == CMD_HAZARD) ? CMD_HAZARD_OFF : CMD_HAZARD;
-      xQueueOverwrite(hazardQueue, &hazardMode);
-
-      Serial.printf("[INPUT] Hazard button pressed. New State: %s\n",
-                    hazardMode == CMD_HAZARD ? "ACTIVE (CMD_HAZARD)" : "IDLE (CMD_HAZARD_OFF)");
-    }
-  } 
-  // Falling edge: Reset latches when button is released
-  else if (!isPressed && wasPressed) {
-    wasPressed      = false;
-    comboSuppressed = false;
-  }
+bool InputController::receiveEvent(ButtonEvent& outEvent, TickType_t ticksToWait) const {
+    return (s_queue != nullptr) && (xQueueReceive(s_queue, &outEvent, ticksToWait) == pdTRUE);
 }
-/**
-  * @brief Scans and processes human interface interaction layers for the vehicle horn.
-  * Evaluates mechanical edge transitions and dispatches state updates down the queue backplane.
-  */
-void processHornButton() {
-  static bool lastHornState = false;
 
-  // Active-LOW evaluation: Pressed = true (voltage pulled to ground baseline)
-  // Suppress horn if Hazard + Horn portal combo is being held (when ignition interlock is off)
-  bool suppressForCombo = (!useIgnitionInterlock && Hazard.isPressed && Horn.isPressed);
-  bool currentHornState = suppressForCombo ? false : Horn.isPressed;
-
-  if (currentHornState != lastHornState) {
-    lastHornState = currentHornState;
-    
-    // Explicit Thread-Safe Queue Routing: Dispatch the boolean assert flag downstream
-    // Overwrite behavior ensures Core 0 updates instantly without queue overflow lag
-    xQueueOverwrite(hornQueue, &lastHornState);
-    
-    Serial.printf("[INPUT] Mechanical Horn contact edge verified. Dispatched packet state: %s\n",
-                  lastHornState ? "ASSERT_HIGH" : "RELEASE_LOW");
-  }
+QueueHandle_t InputController::queueHandle() const noexcept {
+    return s_queue;
 }
-/**
-  * @brief Scans the ignition key state and pushes status directives down
-  • to the processSystemInterlockSupervisor queue pipeline on state modifications.
-  */
-bool processIgnitionButton() {
-  static bool lastIgnitionState = false;
 
-  // Active-LOW evaluation: Pressed = LOW (Ignition ON), Unpressed = HIGH (Ignition OFF)
-  bool currentIgnitionOn = (digitalRead(Ignition.value) == LOW);
-  if (currentIgnitionOn != lastIgnitionState) {
-    lastIgnitionState = currentIgnitionOn;
-    SignalCommand cmd = currentIgnitionOn ? CMD_IGNITION_ON : CMD_IGNITION_OFF;
-    xQueueOverwrite(ignitionQueue, &cmd);
-    Serial.printf("[INPUT] Ignition transition caught. Dispatching event to Queue: %s\n",
-    currentIgnitionOn ? "CMD_IGNITION_ON" : "CMD_IGNITION_OFF");
-  }
-  return currentIgnitionOn;
+void InputController::notifySignalsOff() const noexcept {
+    setActiveSignal(SIG_OFF);
 }
-/**
-  * @brief Monitors for simultaneous Hazard + Horn button hold (2 seconds)
-  *        to launch the 5-minute Wi-Fi portal when Ignition Interlock is disabled.
-  */
-void processPortalComboButton() {
-  static uint32_t comboStartTime = 0;
-  static bool comboTriggered     = false;
 
-  if (Hazard.isPressed && Horn.isPressed) {
-    if (comboStartTime == 0) {
-      comboStartTime = millis();
-    } else if (!comboTriggered && (millis() - comboStartTime >= 2000)) {
-      comboTriggered = true;
-      Serial.println("[INPUT] Hazard + Horn hold detected! Launching 5-minute Wi-Fi portal.");
-      
-      // Launch the 5-minute Wi-Fi portal
-      startWebPortal();
-
-      // --- VISUAL FEEDBACK: Flash all 4 corner lights twice ---
-      // Temporarily pause Core 0 lighting tasks so they don't fight the confirmation flash
-      if (systemEventGroup != NULL) {
-        xEventGroupSetBits(systemEventGroup, BIT_LIGHTING_OVERRIDE);
-        vTaskDelay(pdMS_TO_TICKS(15)); // Allow Core 0 tasks to finish current 10ms slice cleanly
-      }
-
-      for (int flash = 0; flash < 2; flash++) {
-        FrontLeft  = true;
-        FrontRight = true;
-        BackLeft   = true;
-        BackRight  = true;
-        vTaskDelay(pdMS_TO_TICKS(70));
-
-        FrontLeft  = false;
-        FrontRight = false;
-        BackLeft   = false;
-        BackRight  = false;
-        vTaskDelay(pdMS_TO_TICKS(70));
-      }
-
-      // Release override lock so Core 0 lighting tasks resume cleanly
-      if (systemEventGroup != NULL) {
-        xEventGroupClearBits(systemEventGroup, BIT_LIGHTING_OVERRIDE);
-      }
+bool InputController::isBrakePressed() const noexcept {
+    bool pressed = false;
+    if (s_brakeMailbox != nullptr) {
+        xQueuePeek(s_brakeMailbox, &pressed, 0);
     }
-  } else {
-    // Reset tracking once either button is released
-    comboStartTime = 0;
-    comboTriggered = false;
-  }
+    return pressed;
 }
-/**
-  • @brief Dedicated Human Interface Scanning Task isolated to Core 1.
-  * 
-  * @param pvParameters Standard untyped FreeRTOS task argument block pointer (Unused).
-  */
-void mainInputProcessorTask(void* pvParameters) {
-  uint32_t waitTime = 15;
-  bool ignitionOn = false;
-  for (;;) {
-    // Feed watchdog on every input scan cycle
-    esp_task_wdt_reset();
-    // Standard Wire Check: Only query the physical pin if the interlock wire is used
-    if (useIgnitionInterlock){
-      ignitionOn = processIgnitionButton();
-    } else {
-      // Allow manual portal launch via Hazard + Horn hold when ignition wire is not used
-      processPortalComboButton();
-    }
-    // Core Execution Gate: Allow inputs if ignition is physically on, OR if interlock is disabled entirely
-    if (ignitionOn || !useIgnitionInterlock) {
-      if (useBrakelights) {
-        detectBrakePedal();
-      }
-      processTurnSignalButtons();
-      processHornButton(); 
-    }
-    processHazardButton();
 
-    // Core Execution Gate: If interlock is disabled, we proceed immediately as if
-    // ignition is active, bypassing all key-wire checks for standalone operation.
-    if (ignitionOn || hazardMode == CMD_HAZARD || !useIgnitionInterlock) {
-      waitTime = 15;
-    } else {
-      waitTime = 200; 
+uint8_t InputController::getRawMask() const noexcept {
+    return readButtonsMask();
+}
+
+bool InputController::prepareForSleep() const noexcept {
+    if (s_sleepMutex == nullptr) return false;
+    if (xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(waitTime));
-  }
+    if ((readButtonsMask() & (kMaskIgnition | kMaskHazard)) != 0) {
+        xSemaphoreGive(s_sleepMutex);
+        return false;
+    }
+
+    s_inLightSleep = true;
+    setInterruptsEnabled(false);
+    xSemaphoreGive(s_sleepMutex);
+    return true;
+}
+
+void InputController::resumeFromSleep() const noexcept {
+    if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_inLightSleep = false;
+        setInterruptsEnabled(true);
+        if (readButtonsMask() != 0 && s_taskHandle != nullptr) {
+            xTaskNotifyGive(s_taskHandle);
+        }
+        xSemaphoreGive(s_sleepMutex);
+    }
+}
+
+UBaseType_t InputController::stackWordsRemaining() const noexcept {
+    return (s_taskHandle != nullptr) ? uxTaskGetStackHighWaterMark(s_taskHandle) : 0;
 }
