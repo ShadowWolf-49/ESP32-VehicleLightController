@@ -3,6 +3,7 @@
 All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are documented in this file.
 
 ## - 2026-12-04
+Upgraded from V1.0.0 to V1.1.0.
 
 ### Added
 - **External ESP32 UART2 Communication (`uart.hpp`, `uart.cpp`):**
