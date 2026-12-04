@@ -4,7 +4,9 @@
 #include "outputs.hpp"
 #include "mpu_sensor.hpp"
 #include "web_portal.hpp"
+#include "uart.hpp"
 #include "driver/gpio.h"
+#include "soc/gpio_struct.h"
 #include "esp_sleep.h"
 #include "esp_task_wdt.h"
 #include "freertos/task.h"
@@ -17,9 +19,9 @@ namespace {
 
     enum PowerProfile : uint8_t {
         PROFILE_UNKNOWN = 0,
-        PROFILE_ACTIVE  = 1, // Ignition ON: Full system + MPU6050 active
-        PROFILE_PARTIAL = 2, // Ignition OFF, but Hazards ON or Web Portal active: MPU6050 sleeping
-        PROFILE_STANDBY = 3  // Ignition OFF, Hazards OFF, Web Portal OFF: Light Sleep eligible
+        PROFILE_ACTIVE  = 1, // Ignition ON (or active lights/inputs when !useIgnition)
+        PROFILE_PARTIAL = 2, // Stationary Hazard or timed Web Portal active
+        PROFILE_STANDBY = 3  // Completely idle: Light Sleep eligible
     };
 
     void setTaskWdt(TaskHandle_t handle, bool& isSubscribed, bool enable) {
@@ -35,27 +37,92 @@ namespace {
         }
     }
 
+    bool anySignalOrInputActive() {
+        const uint8_t activeMask = useIgnition
+            ? inputs.getRawMask()
+            : (inputs.getRawMask() & ~kMaskIgnition);
+
+        if (activeMask != 0) {
+            return true;
+        }
+
+        const OutputDiagState st = outputs.getDiagState();
+        return st.frontLeft || st.frontRight || st.rearLeft || st.rearRight ||
+               st.horn || st.brakeRequested || st.hazardActive;
+    }
+
+    void configureSleepWakePins(bool enable) {
+        const gpio_int_type_t wakeLevel = kActiveLowButtons ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
+
+      // Allow incoming UART2 start-bit (LOW level on GPIO 15) to wake ESP32 when UART2 is enabled
+      if (useExtUart) {
+          const auto uartRxPin = static_cast<gpio_num_t>(kExtUartRxPin);
+          if (enable) {
+              gpio_wakeup_enable(uartRxPin, GPIO_INTR_LOW_LEVEL);
+          } else {
+              gpio_wakeup_disable(uartRxPin);
+          }
+      }
+
+        if (useIgnition) {
+            const auto ignPin = static_cast<gpio_num_t>(Ignition.value);
+            const auto hazPin = static_cast<gpio_num_t>(Hazard.value);
+            if (enable) {
+                gpio_wakeup_enable(ignPin, wakeLevel);
+                gpio_wakeup_enable(hazPin, wakeLevel);
+            } else {
+                gpio_wakeup_disable(ignPin);
+                gpio_wakeup_disable(hazPin);
+            }
+        } else {
+            // Standalone mode (!useIgnition): wake immediately on Left, Right, Hazard, Horn, or Brake
+            for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+                if (buttons[i] == &Ignition) continue;
+                const auto pin = static_cast<gpio_num_t>(buttons[i]->value);
+                if (enable) {
+                    gpio_wakeup_enable(pin, wakeLevel);
+                } else {
+                    gpio_wakeup_disable(pin);
+                }
+            }
+        }
+    }
+
+    uint8_t readWokenButtonMask() {
+        uint8_t mask = inputs.getRawMask();
+        const uint32_t st0 = GPIO.status;
+        const uint32_t st1 = GPIO.status1.val;
+
+        for (size_t i = 0; i < NUM_BUTTONS; ++i) {
+            const uint8_t pin = buttons[i]->value;
+            const bool intrLatched = (pin < 32)
+                ? ((st0 & (1UL << pin)) != 0)
+                : ((st1 & (1UL << (pin - 32))) != 0);
+            if (intrLatched) {
+                mask |= (1 << i);
+            }
+        }
+        return mask;
+    }
+
     /**
      * @brief Lightweight Core 0 heartbeat task subscribed to the Hardware Task Watchdog.
      *        Verifies Core 0 FreeRTOS scheduler health without waking idle output tasks.
      */
     void runCore0WatchdogTask(void* arg) {
         while (true) {
-            // Only reset WDT while currently subscribed (avoids ESP_ERR_NOT_FOUND during sleep)
             if (esp_task_wdt_status(nullptr) == ESP_OK) {
                 esp_task_wdt_reset();
             }
             vTaskDelay(pdMS_TO_TICKS(500));
         }
     }
-
     void runSupervisorTask(void* arg) {
-        PowerProfile activeProfile     = PROFILE_UNKNOWN;
-        uint32_t     standbyStartMs    = 0;
+        PowerProfile activeProfile      = PROFILE_UNKNOWN;
+        uint32_t     standbyStartMs     = 0;
         bool         superWdtSubscribed = false;
         bool         core0WdtSubscribed = false;
 
-        // Subscribe both Core 1 (supervisor) and Core 0 (heartbeat) to the Hardware Watchdog
         setTaskWdt(s_supervisorTaskHandle, superWdtSubscribed, true);
         setTaskWdt(s_core0WdtTaskHandle,   core0WdtSubscribed, true);
 
@@ -64,33 +131,49 @@ namespace {
                 esp_task_wdt_reset();
             }
 
-            const uint32_t now           = millis();
-            const bool     ignitionOn    = !useIgnition || ((inputs.getRawMask() & kMaskIgnition) != 0);
-            const bool     hazardActive  = outputs.getDiagState().hazardActive;
-            const bool     portalRunning = webPortal.isRunning();
+            const uint32_t now          = millis();
+            const bool     ignPinOn     = (inputs.getRawMask() & kMaskIgnition) != 0;
+            const bool     hazardActive = outputs.getDiagState().hazardActive;
+            const bool     portalBlocks = (portalTimeoutMs > 0) && webPortal.isRunning();
+            const bool     systemActive = useIgnition
+                ? ignPinOn
+                : (!useLightSleep || anySignalOrInputActive());
 
             PowerProfile targetProfile = PROFILE_STANDBY;
-            if (ignitionOn) {
+            if (systemActive) {
                 targetProfile = PROFILE_ACTIVE;
-            } else if (hazardActive || portalRunning) {
+            } else if (hazardActive || portalBlocks) {
                 targetProfile = PROFILE_PARTIAL;
             }
 
             if (targetProfile != activeProfile) {
                 activeProfile = targetProfile;
+                const bool mpuReady = mpuSensor.isAvailable();
 
                 if (activeProfile == PROFILE_ACTIVE) {
                     standbyStartMs = 0;
                     mpuSensor.setSleep(false);
-                    sysLog.info(TAG, "Profile 1 (Active): MPU6050 awake, full telemetry enabled");
+                    if (mpuReady) {
+                        sysLog.info(TAG, "Profile 1 (Active): Full system active, MPU6050 awake");
+                    } else {
+                        sysLog.info(TAG, "Profile 1 (Active): Full system active");
+                    }
                 } else if (activeProfile == PROFILE_PARTIAL) {
                     standbyStartMs = 0;
                     mpuSensor.setSleep(true);
-                    sysLog.info(TAG, "Profile 2 (Stationary Hazard/Portal): MPU6050 in low-power sleep");
+                    if (mpuReady) {
+                        sysLog.info(TAG, "Profile 2 (Stationary Hazard/Portal): MPU6050 in low-power sleep");
+                    } else {
+                        sysLog.info(TAG, "Profile 2 (Stationary Hazard/Portal)");
+                    }
                 } else {
                     standbyStartMs = now;
                     mpuSensor.setSleep(true);
-                    sysLog.info(TAG, "Profile 3 (Idle): Waiting %lu ms before Light Sleep", sleepDelayMs);
+                    if (useLightSleep) {
+                        sysLog.info(TAG, "Profile 3 (Idle): Waiting %lu ms before Light Sleep", sleepDelayMs);
+                    } else {
+                        sysLog.info(TAG, "Profile 3 (Idle): Light Sleep disabled, staying awake");
+                    }
                 }
             }
 
@@ -98,16 +181,30 @@ namespace {
             if (activeProfile == PROFILE_STANDBY && useLightSleep &&
                 (now - standbyStartMs >= sleepDelayMs)) {
 
-                // Double-check no input, hazard, or web portal woke up in the last millisecond
-                if ((inputs.getRawMask() & (kMaskIgnition | kMaskHazard)) != 0 ||
-                    outputs.getDiagState().hazardActive ||
-                    webPortal.isRunning()) {
+                // Double-check no input, output, or timed portal woke up in the last millisecond
+                const bool wokeBeforeSleep = useIgnition
+                    ? (((inputs.getRawMask() & (kMaskIgnition | kMaskHazard)) != 0) || outputs.getDiagState().hazardActive)
+                    : anySignalOrInputActive();
+
+                if (wokeBeforeSleep || ((portalTimeoutMs > 0) && webPortal.isRunning())) {
                     activeProfile = PROFILE_UNKNOWN;
                     vTaskDelay(pdMS_TO_TICKS(20));
                     continue;
                 }
 
-                sysLog.info(TAG, "Entering ESP32 Light Sleep (Wake: Ignition or Hazard)...");
+                sysLog.info(TAG, "Entering ESP32 Light Sleep...");
+
+                // If portalTimeoutMs == 0 ("always on"), cleanly stop Wi-Fi before halting clocks
+                const bool restartPortalOnWake = (portalTimeoutMs == 0) && autoLaunchWebOnIgn && webPortal.isRunning();
+                if (webPortal.isRunning()) {
+                    webPortal.stop();
+                    uint32_t waitMs = 0;
+                    while (webPortal.isRunning() && waitMs < 500) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        waitMs += 10;
+                    }
+                }
+
                 outputs.allOff();
                 mpuSensor.setSleep(true);
 
@@ -122,24 +219,24 @@ namespace {
                 setTaskWdt(s_core0WdtTaskHandle,   core0WdtSubscribed, false);
                 setTaskWdt(s_supervisorTaskHandle, superWdtSubscribed, false);
 
-                // Allow UART log buffer a brief moment to finish transmitting before halting clocks
+                // Notify companion ESP32 that Main Controller is entering Light Sleep, then flush TX
+                extUart.sendCommand(CMD_SLEEP_ENTER);
+                vTaskDelay(pdMS_TO_TICKS(15));
+                extUart.prepareForSleep();
                 vTaskDelay(pdMS_TO_TICKS(50));
                 Serial.flush();
 
-                const gpio_int_type_t wakeLevel = kActiveLowButtons ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
-                const auto ignPin = static_cast<gpio_num_t>(Ignition.value);
-                const auto hazPin = static_cast<gpio_num_t>(Hazard.value);
-
-                gpio_wakeup_enable(ignPin, wakeLevel);
-                gpio_wakeup_enable(hazPin, wakeLevel);
+                configureSleepWakePins(true);
                 esp_sleep_enable_gpio_wakeup();
 
-                // CPU halts here at ultra-low power until Ignition or Hazard is asserted
+                // CPU halts here at ultra-low power until a configured wakeup pin is asserted
                 esp_light_sleep_start();
 
+                // Capture which pin woke the chip BEFORE clearing wakeup/interrupt status
+                const uint8_t wokenMask = readWokenButtonMask();
+
                 // Disable level wakeup immediately and restore edge ISRs + input task
-                gpio_wakeup_disable(ignPin);
-                gpio_wakeup_disable(hazPin);
+                configureSleepWakePins(false);
                 esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
                 // Re-subscribe both Core 1 & Core 0 heartbeat tasks to the Hardware Watchdog
@@ -149,13 +246,19 @@ namespace {
                     esp_task_wdt_reset();
                 }
 
-                inputs.resumeFromSleep();
+                inputs.resumeFromSleep(wokenMask);
+                extUart.resumeFromSleep();
+                extUart.sendCommand(CMD_WAKE_UP);
+
+                if (restartPortalOnWake) {
+                    webPortal.start();
+                }
 
                 sysLog.info(TAG, "Woke from Light Sleep (Cause: %d)", static_cast<int>(esp_sleep_get_wakeup_cause()));
                 activeProfile  = PROFILE_UNKNOWN;
                 standbyStartMs = millis();
 
-                // Give btn_ctrl_task 30 ms to read the waking pin and emit CMD_IGNITION_ON or CMD_HAZARD_ON
+                // Give btn_ctrl_task / uart2_task 30 ms to process the waking event
                 vTaskDelay(pdMS_TO_TICKS(30));
                 continue;
             }
@@ -175,10 +278,10 @@ esp_err_t SystemSupervisor::begin(UBaseType_t taskPriority, uint32_t stackSize, 
     wdtCfg.idle_core_mask = 0;    // Monitor explicit heartbeat tasks rather than idle tasks
     wdtCfg.trigger_panic  = true; // Force clean hardware reset if Core 0 or Core 1 hangs
 
-    esp_err_t wdtErr = esp_task_wdt_init(&wdtCfg);
+    esp_err_t wdtErr = esp_task_wdt_reconfigure(&wdtCfg);
     if (wdtErr == ESP_ERR_INVALID_STATE) {
-        // Watchdog already initialized by Arduino Core: reconfigure with our timeout & panic rules
-        wdtErr = esp_task_wdt_reconfigure(&wdtCfg);
+        // Watchdog not yet initialized by Arduino Core: initialize it now
+        wdtErr = esp_task_wdt_init(&wdtCfg);
     }
     if (wdtErr != ESP_OK) {
         sysLog.warn(TAG, "Task Watchdog init/reconfigure returned %d", wdtErr);

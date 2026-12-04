@@ -4,6 +4,7 @@
 #include "mpu_sensor.hpp"
 #include "outputs.hpp"
 #include "web_portal.hpp"
+#include "uart.hpp"
 #include "freertos/task.h"
 
 namespace {
@@ -26,6 +27,7 @@ namespace {
             case CMD_LEFT:
                 sysLog.info(TAG, "CMD_LEFT");
                 mpuSensor.setActiveTurnSignal(CMD_LEFT);
+                outputs.setHazardsOff();
                 outputs.setLeftSignal();
                 break;
 
@@ -37,6 +39,7 @@ namespace {
             case CMD_RIGHT:
                 sysLog.info(TAG, "CMD_RIGHT");
                 mpuSensor.setActiveTurnSignal(CMD_RIGHT);
+                outputs.setHazardsOff();
                 outputs.setRightSignal();
                 break;
 
@@ -82,14 +85,16 @@ namespace {
                 sysLog.info(TAG, "CMD_BRAKE_ON (Physical pedal)");
                 mpuSensor.setPhysicalBrakePressed(true);
                 outputs.setBrakeActive(true);
+                extUart.sendCommand(CMD_BRAKE_ON);
                 break;
 
             case CMD_BRAKE_OFF:
                 sysLog.info(TAG, "CMD_BRAKE_OFF (Physical pedal)");
                 mpuSensor.setPhysicalBrakePressed(false);
-                if (!mpuSensor.isBrakeActive()) {
+                if (!useMPUBrake || !mpuSensor.isBrakeActive()) {
                     outputs.setBrakeActive(false);
                 }
+                extUart.sendCommand(CMD_BRAKE_OFF);
                 break;
 
             case CMD_AUTO_BRAKE_ON:
@@ -99,6 +104,7 @@ namespace {
 
             case CMD_AUTO_BRAKE_OFF:
                 sysLog.info(TAG, "CMD_AUTO_BRAKE_OFF (MPU deceleration)");
+                outputs.setEmergencyBrake(false);
                 if (!inputs.isBrakePressed()) {
                     outputs.setBrakeActive(false);
                 }
@@ -115,6 +121,7 @@ namespace {
             case CMD_IGNITION_ON:
                 sysLog.info(TAG, "CMD_IGNITION_ON");
                 outputs.setIgnition(useIgnition);
+                extUart.sendCommand(CMD_IGNITION_ON);
                 if (autoLaunchWebOnIgn) {
                     webPortal.start();
                 }
@@ -124,18 +131,19 @@ namespace {
                 sysLog.info(TAG, "CMD_IGNITION_OFF");
                 mpuSensor.setActiveTurnSignal(CMD_OFF);
                 outputs.setIgnition(false);
+                extUart.sendCommand(CMD_IGNITION_OFF);
                 if (useIgnition) {
                     outputs.setBlinkersOff();
                     webPortal.stop();
                 }
                 break;
 
-            case CMD_CONFIG:
+            case CMD_CALIBRATE:
                 if (useMPU) {
-                    sysLog.info(TAG, "CMD_CONFIG (Running MPU calibration...)");
+                    sysLog.info(TAG, "CMD_CALIBRATE (Running MPU calibration...)");
                     mpuSensor.calibrate();
                 } else {
-                    sysLog.info(TAG, "CMD_CONFIG (MPU disabled via useMPU)");
+                    sysLog.info(TAG, "CMD_CALIBRATE (MPU disabled via useMPU)");
                 }
                 break;
 
@@ -147,6 +155,30 @@ namespace {
             case CMD_WEB:
                 sysLog.info(TAG, "CMD_WEB");
                 webPortal.start();
+                break;
+
+            case CMD_RELAY7_ON:
+                sysLog.info(TAG, "CMD_RELAY7_ON");
+                outputs.setRelay7(true);
+                break;
+
+            case CMD_RELAY7_OFF:
+                sysLog.info(TAG, "CMD_RELAY7_OFF");
+                outputs.setRelay7(false);
+                break;
+
+            case CMD_RELAY8_ON:
+                sysLog.info(TAG, "CMD_RELAY8_ON");
+                outputs.setRelay8(true);
+                break;
+
+            case CMD_RELAY8_OFF:
+                sysLog.info(TAG, "CMD_RELAY8_OFF");
+                outputs.setRelay8(false);
+                break;
+
+            case CMD_SLEEP_ENTER:
+            case CMD_WAKE_UP:
                 break;
         }
     }

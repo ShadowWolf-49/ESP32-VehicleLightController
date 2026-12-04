@@ -4,6 +4,7 @@
 #include "inputs.hpp"
 #include "outputs.hpp"
 #include "mpu_sensor.hpp"
+#include "uart.hpp"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -46,13 +47,38 @@ namespace {
         }
     }
 
+    void resetPortalTimer() {
+        if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            s_portalStartTimeMs = millis();
+            xSemaphoreGive(s_portalMutex);
+        }
+    }
+
     bool isBufferLoggingActive() {
         return useLogging && (logTarget == LOG_TO_BUFFER || logTarget == LOG_TO_BOTH);
     }
 
     String formatRemainingTime() {
+        if (portalTimeoutMs == 0) {
+            return "Never (Always On)";
+        }
         const uint32_t remSec = getRemainingSeconds();
         return String(remSec / 60) + "m " + String(remSec % 60) + "s";
+    }
+
+    String buildTimerHeader(bool includeUptime = false) {
+        const uint32_t remSec = getRemainingSeconds();
+        String h = "<div class='timer'>Portal auto-closes in: <b id='remTime'>" + formatRemainingTime() + "</b>";
+        if (includeUptime) {
+            h += " | Uptime: <b id='uptime'>--</b>";
+        }
+        h += "</div>";
+        if (portalTimeoutMs > 0) {
+            h += "<script>(function(){let s=" + String(remSec) +
+                 ";setInterval(function(){if(s>0){s--;const e=document.getElementById('remTime');"
+                 "if(e)e.textContent=Math.floor(s/60)+'m '+(s%60)+'s';}},1000);})();</script>";
+        }
+        return h;
     }
 
     String buildNavBar(const char* activePage) {
@@ -66,6 +92,26 @@ namespace {
         nav += "</div>";
         return nav;
     }
+
+    String msToSecStr(uint32_t ms) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%.3f", ms / 1000.0);
+        String s(buf);
+        while (s.endsWith("0")) {
+            s.remove(s.length() - 1);
+        }
+        if (s.endsWith(".")) {
+            s.remove(s.length() - 1);
+        }
+        return s;
+    }
+
+    uint32_t secStrToMs(const String& secStr) {
+        const double sec = secStr.toDouble();
+        if (sec <= 0.0) return 0;
+        return static_cast<uint32_t>(sec * 1000.0 + 0.5);
+    }
+
     String buildDiagnosticsHTML() {
         String html;
         html.reserve(6800);
@@ -89,8 +135,8 @@ namespace {
                   ".lamp-green{background:#2e7d32;color:#fff;border-color:#81c784;box-shadow:0 0 10px #2e7d32;}"
                   "</style></head><body>");
 
-        html += F("<h2>Live System Diagnostics</h2>"
-                  "<div class='timer'>Portal closes in: <b id='remTime'>--</b> | Uptime: <b id='uptime'>--</b></div>");
+        html += F("<h2>Live System Diagnostics</h2>");
+        html += buildTimerHeader(true);
         html += buildNavBar("diag");
         html += F("<div style='margin-bottom:12px;'><button id='toggleBtn' class='btn btn-pause' onclick='toggleLive()'>Pause Live</button></div>");
 
@@ -101,9 +147,13 @@ namespace {
                   "<div id='oRL' class='lamp'>REAR LEFT: OFF</div>"
                   "<div id='oRR' class='lamp'>REAR RIGHT: OFF</div>"
                   "</div>"
-                  "<div class='grid' style='margin-bottom:0;'>"
+                  "<div class='grid'>"
                   "<div id='oRun' class='lamp'>RUNNING LIGHTS: OFF</div>"
                   "<div id='oHorn' class='lamp'>HORN RELAY: OFF</div>"
+                  "</div>"
+                  "<div class='grid' style='margin-bottom:0;'>"
+                  "<div id='oR7' class='lamp'>RELAY 7: OFF</div>"
+                  "<div id='oR8' class='lamp'>RELAY 8: OFF</div>"
                   "</div></div>");
 
         html += F("<h3>Live Hardware Inputs</h3><div class='card'>"
@@ -131,8 +181,10 @@ namespace {
         addRow("Core 0: Brakes Task Stack", "stkBrake");
         addRow("Core 0: Horn Relay Task Stack", "stkHorn");
         addRow("Core 0: Running Lights Stack", "stkIgn");
+        addRow("Core 0: Aux Relays Stack", "stkAux");
         addRow("Core 0: Web Portal Task Stack", "stkPortal");
         addRow("Core 0: Logger Worker Stack", "stkLog");
+        addRow("Core 0: External UART2 Stack", "stkUart");
         addRow("Core 0: Watchdog Heartbeat Stack", "stkWdt0");
         addRow("Brake Output Requested", "brakeReq");
         addRow("Hazard Mode Active", "hazActive");
@@ -162,6 +214,8 @@ namespace {
                   "setLamp('oRR','REAR RIGHT',d.oRR,'lamp-red');"
                   "setLamp('oRun','RUNNING LIGHTS',d.oRun,'lamp-blue');"
                   "setLamp('oHorn','HORN RELAY',d.oHorn,'lamp-blue');"
+                  "setLamp('oR7','RELAY 7',d.oR7,'lamp-blue');"
+                  "setLamp('oR8','RELAY 8',d.oR8,'lamp-blue');"
                   "setLamp('bLeft',null,d.bLeft,'lamp-green');"
                   "setLamp('bRight',null,d.bRight,'lamp-green');"
                   "setLamp('bHaz',null,d.bHaz,'lamp-green');"
@@ -172,7 +226,7 @@ namespace {
                   "setVal('heap',d.heap,d.heapWarn);"
                   "setStk('stkInput',d.stkInput);setStk('stkMpu',d.stkMpu);setStk('stkEvent',d.stkEvent);setStk('stkSuper',d.stkSuper);"
                   "setStk('stkBlink',d.stkBlink);setStk('stkHaz',d.stkHaz);setStk('stkBrake',d.stkBrake);setStk('stkHorn',d.stkHorn);"
-                  "setStk('stkIgn',d.stkIgn);setStk('stkPortal',d.stkPortal);setStk('stkLog',d.stkLog);setStk('stkWdt0',d.stkWdt0);"
+                  "setStk('stkIgn',d.stkIgn);setStk('stkAux',d.stkAux);setStk('stkPortal',d.stkPortal);setStk('stkLog',d.stkLog);setStk('stkUart',d.stkUart);setStk('stkWdt0',d.stkWdt0);"
                   "setVal('brakeReq',d.brakeReq);setVal('hazActive',d.hazActive);setVal('mpuBrake',d.mpuBrake);"
                   "setVal('mpuOnline',d.mpuOnline,d.mpuOnlineWarn);setVal('mpuCal',d.mpuCal,!d.mpuCalOk);"
                   "setVal('pitch',d.pitch);setVal('grav',d.grav);setVal('biasA',d.biasA);setVal('biasG',d.biasG);"
@@ -197,8 +251,9 @@ namespace {
                   "line-height:1.45;color:#a5d6a7;min-height:280px;max-height:65vh;overflow-y:auto;white-space:pre-wrap;word-break:break-word;}"
                   "</style></head><body>");
 
-        html += F("<h2>Live Ring-Buffer Logs (Last 30 Events)</h2>"
-                  "<div class='timer'>Portal closes in: <b id='remTime'>--</b> | Stored lines: <b id='logCount'>0</b> / 30</div>");
+        html += F("<h2>Live Ring-Buffer Logs (Last 30 Events)</h2>");
+        html += buildTimerHeader(false);
+        html += F("<div class='timer' style='margin-top:-8px;'>Stored lines: <b id='logCount'>0</b> / 30</div>");
         html += buildNavBar("logs");
         html += F("<div style='display:flex;gap:10px;margin-bottom:12px;'>"
                   "<button id='toggleBtn' class='btn btn-pause' onclick='toggleLive()'>Pause Live</button>"
@@ -221,8 +276,10 @@ namespace {
     }
 
     String buildConfigHTML(const String& statusBanner = "") {
+        const FactoryDefaults def = storage.getDefaults();
+
         String html;
-        html.reserve(11500);
+        html.reserve(14500);
         html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                   "<title>Vehicle Light Controller</title><style>"
                   "body{font-family:Arial,sans-serif;background:#121212;color:#eee;margin:0;padding:15px;}"
@@ -235,15 +292,19 @@ namespace {
                   ".banner-err{background:#b71c1c;}"
                   ".row{display:flex;justify-content:space-between;align-items:center;margin:8px 0;padding:6px;background:#1e1e1e;border-radius:4px;}"
                   "label{font-size:0.95em;flex:1;padding-right:10px;}"
-                  "input[type=number],input[type=text],select{width:155px;padding:6px;background:#2c2c2c;color:#fff;border:1px solid #555;border-radius:4px;font-size:0.95em;}"
-                  "input[type=checkbox]{transform:scale(1.4);margin-right:10px;}"
+                  ".ctrl{display:flex;align-items:center;gap:6px;}"
+                  "input[type=number],input[type=text],select{width:140px;padding:6px;background:#2c2c2c;color:#fff;border:1px solid #555;border-radius:4px;font-size:0.95em;}"
+                  "input[type=checkbox]{transform:scale(1.4);margin-right:6px;}"
+                  ".btn-rst{flex:0 0 auto;width:28px;height:28px;padding:0;background:#3a2818;color:#ffb74d;border:1px solid #d9822b;border-radius:6px;font-size:16px;font-weight:bold;line-height:26px;text-align:center;cursor:pointer;}"
+                  ".btn-rst:hover{background:#52371f;color:#ffe082;}"
+                  ".btn-rst.hidden{visibility:hidden;pointer-events:none;}"
                   ".btns{position:sticky;bottom:0;background:#121212;padding:12px 0;display:flex;gap:10px;border-top:1px solid #333;}"
                   "button{flex:1;padding:12px;font-size:1em;font-weight:bold;border:none;border-radius:5px;cursor:pointer;}"
                   ".btn-ram{background:#0288d1;color:#fff;}.btn-flash{background:#2e7d32;color:#fff;}"
                   "</style></head><body>");
 
-        html += "<h2>ESP32 Vehicle Light Controller</h2>";
-        html += "<div class='timer'>Portal auto-closes in: <b>" + formatRemainingTime() + "</b></div>";
+        html += F("<h2>ESP32 Vehicle Light Controller</h2>");
+        html += buildTimerHeader(false);
         html += buildNavBar("cfg");
 
         if (statusBanner.length() > 0) {
@@ -253,89 +314,96 @@ namespace {
 
         html += F("<form action='/save' method='POST'>");
 
-        auto addNum = [&](const char* label, const char* name, const String& val, const char* step, const char* minAttr = "") {
-            html += "<div class='row'><label>" + String(label) + "</label>"
-                    "<input type='number' step='" + String(step) + "' name='" + String(name) + "' value='" + val + "' " + String(minAttr) + " required></div>";
+        auto addNum = [&](const char* label, const char* name, const String& val, const String& defVal, const char* step, const char* minAttr = "") {
+            const bool changed = (val.toFloat() != defVal.toFloat());
+            html += "<div class='row'><label>" + String(label) + "</label><div class='ctrl'>"
+                    "<input type='number' step='" + String(step) + "' name='" + String(name) + "' value='" + val + "' data-def='" + defVal + "' oninput='chkDef(this)' " + String(minAttr) + " required>"
+                    "<button type='button' class='btn-rst" + String(changed ? "" : " hidden") + "' title='Revert to default (" + defVal + ")' onclick='rstField(this)'>&#8634;</button>"
+                    "</div></div>";
         };
 
-        auto addBool = [&](const char* label, const char* name, bool checked) {
-            html += "<div class='row'><label>" + String(label) + "</label>"
-                    "<input type='checkbox' name='" + String(name) + "' value='1'" + (checked ? " checked" : "") + "></div>";
+        auto addBool = [&](const char* label, const char* name, bool checked, bool defChecked) {
+            const bool changed = (checked != defChecked);
+            html += "<div class='row'><label>" + String(label) + "</label><div class='ctrl'>"
+                    "<input type='checkbox' name='" + String(name) + "' value='1' data-def='" + String(defChecked ? "1" : "0") + "' onchange='chkDef(this)'" + (checked ? " checked" : "") + ">"
+                    "<button type='button' class='btn-rst" + String(changed ? "" : " hidden") + "' title='Revert to default' onclick='rstField(this)'>&#8634;</button>"
+                    "</div></div>";
         };
 
-        auto addText = [&](const char* label, const char* name, const String& val, int minLen, int maxLen) {
-            html += "<div class='row'><label>" + String(label) + "</label>"
-                    "<input type='text' name='" + String(name) + "' value='" + val + "' minlength='" + String(minLen) + "' maxlength='" + String(maxLen) + "' required></div>";
+        auto addText = [&](const char* label, const char* name, const String& val, const String& defVal, int minLen, int maxLen) {
+            const bool changed = (val != defVal);
+            html += "<div class='row'><label>" + String(label) + "</label><div class='ctrl'>"
+                    "<input type='text' name='" + String(name) + "' value='" + val + "' data-def='" + defVal + "' oninput='chkDef(this)' minlength='" + String(minLen) + "' maxlength='" + String(maxLen) + "' required>"
+                    "<button type='button' class='btn-rst" + String(changed ? "" : " hidden") + "' title='Revert to default (" + defVal + ")' onclick='rstField(this)'>&#8634;</button>"
+                    "</div></div>";
         };
         html += F("<h3>Feature Toggles</h3>");
-        addBool("Use Ignition Lockout", "useIgn", useIgnition);
-        addBool("Use Running Lights", "useRun", useRunningLights);
-        addBool("Use Brake Lights", "useBrk", useBrakelights);
-        addBool("Use MPU6050 Telemetry*", "useMpu", useMPU);
-        addBool("Use MPU Auto-Brake", "useMpuBrk", useMPUBrake);
-        addBool("Use MPU Auto-Turn Cancel", "useMpuTurn", useMPUTurnSignal);
-        addBool("Use Automatic Light Sleep", "useSlp", useLightSleep);
-        addBool("Use System Logging*", "useLog", useLogging);
-
+        addBool("Use Ignition Lockout", "useIgn", useIgnition, def.useIgnition);
+        addBool("Use Running Lights", "useRun", useRunningLights, def.useRunningLights);
+        addBool("Use Brake Lights", "useBrk", useBrakelights, def.useBrakelights);
+        addBool("Use MPU6050 Telemetry*", "useMpu", useMPU, def.useMPU);
+        addBool("Use MPU Auto-Brake", "useMpuBrk", useMPUBrake, def.useMPUBrake);
+        addBool("Use MPU Auto-Turn Cancel", "useMpuTurn", useMPUTurnSignal, def.useMPUTurnSignal);
+        addBool("Use Automatic Light Sleep", "useSlp", useLightSleep, def.useLightSleep);
+        addBool("Use System Logging*", "useLog", useLogging, def.useLogging);
+        addBool("Use External Communication*", "useUart", useExtUart, def.useExtUart);
 
         html += F("<h3>Input &amp; Hazard Behavior</h3>");
-        html += "<div class='row'><label>Hazard Override Style</label><select name='hazStyle'>"
+        html += "<div class='row'><label>Hazard Override Style</label><div class='ctrl'><select name='hazStyle' data-def='" + String(static_cast<int>(def.hazardOffStyle)) + "' onchange='chkDef(this)'>"
                 "<option value='1'" + String(hazardOffStyle == HAZARD_IGNORE_TURNS ? " selected" : "") + ">1 - Ignore Turns</option>"
                 "<option value='2'" + String(hazardOffStyle == HAZARD_SWITCH_TO_TURN ? " selected" : "") + ">2 - Switch to Turn</option>"
                 "<option value='3'" + String(hazardOffStyle == HAZARD_CANCEL_ALL_OFF ? " selected" : "") + ">3 - Cancel All Off</option>"
-                "</select></div>";
-        addNum("Button Combo Window (ms)", "comboMs", String(comboWindowMs), "1", "min='10'");
-        addNum("Ignition Config Window (ms)", "cfgIgnMs", String(configIgnWindowMs), "1", "min='50'");
-        addNum("Light Sleep Idle Delay (ms)", "slpDlyMs", String(sleepDelayMs), "100", "min='500'");
-
+                "</select><button type='button' class='btn-rst" + String(hazardOffStyle != def.hazardOffStyle ? "" : " hidden") + "' title='Revert to default' onclick='rstField(this)'>&#8634;</button></div></div>";
+        addNum("Button Combo Window (sec)", "comboMs", msToSecStr(comboWindowMs), msToSecStr(def.comboWindowMs), "any", "min='0.01'");
+        addNum("Ignition Calibration Window (sec)", "calIgnMs", msToSecStr(calIgnWindowMs), msToSecStr(def.calIgnWindowMs), "any", "min='0.05'");
+        addNum("Light Sleep Idle Delay (sec)", "slpDlyMs", msToSecStr(sleepDelayMs), msToSecStr(def.sleepDelayMs), "any", "min='0.5'");
 
         html += F("<h3>Logging Configuration</h3>");
-        html += "<div class='row'><label>Log Severity Level</label><select name='logLvl'>"
+        html += "<div class='row'><label>Log Severity Level</label><div class='ctrl'><select name='logLvl' data-def='" + String(static_cast<int>(def.logLevel)) + "' onchange='chkDef(this)'>"
                 "<option value='0'" + String(logLevel == LOG_LEVEL_ERROR ? " selected" : "") + ">0 - Error Only</option>"
                 "<option value='1'" + String(logLevel == LOG_LEVEL_WARN ? " selected" : "") + ">1 - Warn &amp; Error</option>"
                 "<option value='2'" + String(logLevel == LOG_LEVEL_INFO ? " selected" : "") + ">2 - Info, Warn &amp; Error</option>"
                 "<option value='3'" + String(logLevel == LOG_LEVEL_DEBUG ? " selected" : "") + ">3 - Debug (All)</option>"
-                "</select></div>";
-        html += "<div class='row'><label>Log Output Target</label><select name='logTgt'>"
+                "</select><button type='button' class='btn-rst" + String(logLevel != def.logLevel ? "" : " hidden") + "' title='Revert to default' onclick='rstField(this)'>&#8634;</button></div></div>";
+        html += "<div class='row'><label>Log Output Target</label><div class='ctrl'><select name='logTgt' data-def='" + String(static_cast<int>(def.logTarget)) + "' onchange='chkDef(this)'>"
                 "<option value='0'" + String(logTarget == LOG_TO_SERIAL ? " selected" : "") + ">0 - Serial Only</option>"
                 "<option value='1'" + String(logTarget == LOG_TO_BUFFER ? " selected" : "") + ">1 - Buffer Only (Live Web)</option>"
                 "<option value='2'" + String(logTarget == LOG_TO_BOTH ? " selected" : "") + ">2 - Serial &amp; Buffer</option>"
-                "</select></div>";
+                "</select><button type='button' class='btn-rst" + String(logTarget != def.logTarget ? "" : " hidden") + "' title='Revert to default' onclick='rstField(this)'>&#8634;</button></div></div>";
 
         html += F("<h3>Wi-Fi Portal Settings</h3>");
-        addText("Wi-Fi SSID Name", "apSsid", AP_SSID, 1, 31);
-        addText("Wi-Fi Password (8+ chars)", "apPass", AP_PASS, 8, 63);
-        addBool("Auto-Launch Portal on Ignition ON", "webIgn", autoLaunchWebOnIgn);
-        addNum("Portal Timeout (ms, min 180000)", "webTmo", String(portalTimeoutMs), "1000", "min='180000'");
+        addText("Wi-Fi SSID Name", "apSsid", AP_SSID, def.apSsid, 1, 31);
+        addText("Wi-Fi Password (8+ chars)", "apPass", AP_PASS, def.apPass, 8, 63);
+        addBool("Auto-Launch Portal on Ignition ON", "webIgn", autoLaunchWebOnIgn, def.autoLaunchWebOnIgn);
+        addNum("Portal Timeout (sec; 0 = never, min 180)", "webTmo", msToSecStr(portalTimeoutMs), msToSecStr(def.portalTimeoutMs), "any", "min='0'");
 
         html += F("<h3>Turn Signal &amp; Hazard Timings</h3>");
-        addNum("Blinker Half-Period Rate (ms)", "blkRate", String(blinkerRateMs), "1", "min='50'");
-        addNum("Hazard Half-Period Rate (ms)", "hazRate", String(hazardRateMs), "1", "min='50'");
-        addNum("Short Tap Max Press (ms)", "blkShPrs", String(blinkerShortPressMaxMs), "1", "min='50'");
-        addNum("Medium Press Max Hold (ms)", "blkMdPrs", String(blinkerMedPressMaxMs), "1", "min='100'");
-        addNum("Short Tap Run Duration (ms)", "blkShDur", String(blinkerShortDurationMs), "1", "min='200'");
-        addNum("Medium Press Run Duration (ms)", "blkMdDur", String(blinkerMedDurationMs), "1", "min='200'");
+        addNum("Blinker Full-Period Rate (sec)", "blkRate", msToSecStr(blinkerRateMs * 2), msToSecStr(def.blinkerRateMs * 2), "any", "min='0.1'");
+        addNum("Hazard Full-Period Rate (sec)", "hazRate", msToSecStr(hazardRateMs * 2), msToSecStr(def.hazardRateMs * 2), "any", "min='0.1'");
+        addNum("Short Tap Max Press (sec)", "blkShPrs", msToSecStr(blinkerShortPressMaxMs), msToSecStr(def.blinkerShortPressMaxMs), "any", "min='0.05'");
+        addNum("Medium Press Max Hold (sec)", "blkMdPrs", msToSecStr(blinkerMedPressMaxMs), msToSecStr(def.blinkerMedPressMaxMs), "any", "min='0.1'");
+        addNum("Short Tap Run Duration (sec)", "blkShDur", msToSecStr(blinkerShortDurationMs), msToSecStr(def.blinkerShortDurationMs), "any", "min='0.2'");
+        addNum("Medium Press Run Duration (sec)", "blkMdDur", msToSecStr(blinkerMedDurationMs), msToSecStr(def.blinkerMedDurationMs), "any", "min='0.2'");
 
         html += F("<h3>Brake Light &amp; Hazard Modulation</h3>");
-        addNum("Brake Flash Half-Period (ms)", "brkFlRt", String(brakeFlashRateMs), "1", "min='0'");
-        addNum("Brake Flash Duration (ms)", "brkFlDur", String(brakeFlashDurationMs), "1", "min='0'");
-        addNum("Emergency Flash Half-Period (ms)", "emgFlRt", String(emergencyFlashRateMs), "1", "min='0'");
-        addNum("Emergency Flash Duration (ms)", "emgFlDur", String(emergencyFlashDurationMs), "1", "min='0'");
-        addNum("Hazard Active Brake Duty (%)", "hazDuty", String(hazardBrakeDutyPercent), "1", "min='0' max='100'");
+        addNum("Brake Flash Full-Period (sec)", "brkFlRt", msToSecStr(brakeFlashRateMs * 2), msToSecStr(def.brakeFlashRateMs * 2), "any", "min='0'");
+        addNum("Brake Flash Duration (sec)", "brkFlDur", msToSecStr(brakeFlashDurationMs), msToSecStr(def.brakeFlashDurationMs), "any", "min='0'");
+        addNum("Emergency Flash Full-Period (sec)", "emgFlRt", msToSecStr(emergencyFlashRateMs * 2), msToSecStr(def.emergencyFlashRateMs * 2), "any", "min='0'");
+        addNum("Emergency Flash Duration (sec)", "emgFlDur", msToSecStr(emergencyFlashDurationMs), msToSecStr(def.emergencyFlashDurationMs), "any", "min='0'");
+        addNum("Hazard Active Brake Duty (%)", "hazDuty", String(hazardBrakeDutyPercent), String(def.hazardBrakeDutyPercent), "1", "min='15' max='85'");
 
         html += F("<h3>MPU6050 Calibration &amp; Thresholds</h3>");
-        addNum("Vehicle Y Direction (1 / -1)", "vehYDir", String(vehicleYDirection, 1), "1");
-        addNum("Calibration Samples (200..1000)", "calSamp", String(mpuCalSamples), "1", "min='200' max='1000'");
-        addNum("Brake On Threshold (m/s&sup2;)", "brkOnTh", String(mpuBrakeOnThreshold, 2), "0.01");
-        addNum("Brake Off Threshold (m/s&sup2;)", "brkOffTh", String(mpuBrakeOffThreshold, 2), "0.01");
-        addNum("Emergency Threshold (m/s&sup2;)", "emgTh", String(mpuEmergencyThreshold, 2), "0.01");
-        addNum("Brake Confirm Time (ms)", "brkCnfMs", String(mpuBrakeConfirmMs), "1", "min='0'");
-        addNum("Emergency Confirm Time (ms)", "emgCnfMs", String(mpuEmergencyConfirmMs), "1", "min='0'");
-        addNum("Brake Release Hold Time (ms)", "brkRelMs", String(mpuBrakeReleaseMs), "1", "min='0'");
-        addNum("Yaw Turn Cancel Angle (deg)", "yawDeg", String(mpuYawCancelDeg, 1), "0.1", "min='5'");
-        addNum("Straight-Line Yaw Reset (ms)", "trnRstMs", String(mpuTurnResetMs), "1", "min='0'");
-
-        html += F("<p style='font-size:0.8em;color:#888;'>*Note: Hardware startup flags (Use MPU6050, Use System Logging) require Save to Flash + Reboot to initialize tasks.</p>"
+        addNum("Vehicle Y Direction (1 / -1)", "vehYDir", String(vehicleYDirection, 1), String(def.vehicleYDirection, 1), "1");
+        addNum("Calibration Samples (200..1000)", "calSamp", String(mpuCalSamples), String(def.mpuCalSamples), "1", "min='200' max='1000'");
+        addNum("Brake On Threshold (m/s&sup2;)", "brkOnTh", String(mpuBrakeOnThreshold, 2), String(def.mpuBrakeOnThreshold, 2), "0.01");
+        addNum("Brake Off Threshold (m/s&sup2;)", "brkOffTh", String(mpuBrakeOffThreshold, 2), String(def.mpuBrakeOffThreshold, 2), "0.01");
+        addNum("Emergency Threshold (m/s&sup2;)", "emgTh", String(mpuEmergencyThreshold, 2), String(def.mpuEmergencyThreshold, 2), "0.01");
+        addNum("Brake Confirm Time (sec)", "brkCnfMs", msToSecStr(mpuBrakeConfirmMs), msToSecStr(def.mpuBrakeConfirmMs), "any", "min='0'");
+        addNum("Emergency Confirm Time (sec)", "emgCnfMs", msToSecStr(mpuEmergencyConfirmMs), msToSecStr(def.mpuEmergencyConfirmMs), "any", "min='0'");
+        addNum("Brake Release Hold Time (sec)", "brkRelMs", msToSecStr(mpuBrakeReleaseMs), msToSecStr(def.mpuBrakeReleaseMs), "any", "min='0'");
+        addNum("Yaw Turn Cancel Angle (deg)", "yawDeg", String(mpuYawCancelDeg, 1), String(def.mpuYawCancelDeg, 1), "0.1", "min='5'");
+        addNum("Straight-Line Yaw Reset (sec)", "trnRstMs", msToSecStr(mpuTurnResetMs), msToSecStr(def.mpuTurnResetMs), "any", "min='0'");
+        html += F("<p style='font-size:0.8em;color:#888;'>*Note: Hardware startup flags (Use MPU6050, Use External Communication, Use System Logging) require Save to Flash + Reboot to initialize tasks.</p>"
                   "<div class='btns'>"
                   "<button type='submit' name='action' value='ram' class='btn-ram'>Update RAM Only</button>"
                   "<button type='submit' name='action' value='flash' class='btn-flash'>Save to Flash</button>"
@@ -370,6 +438,20 @@ namespace {
                   "</form>"
 
                   "<script>"
+                  "function chkDef(el){"
+                  "  var b=el.parentElement.querySelector('.btn-rst');"
+                  "  if(!b)return;"
+                  "  var d=el.getAttribute('data-def');"
+                  "  var diff=(el.type==='checkbox')?((el.checked?'1':'0')!==d):(el.type==='number'?(parseFloat(el.value)!==parseFloat(d)):(el.value!==d));"
+                  "  b.classList.toggle('hidden',!diff);"
+                  "}"
+                  "function rstField(btn){"
+                  "  var el=btn.parentElement.querySelector('input,select');"
+                  "  if(!el)return;"
+                  "  var d=el.getAttribute('data-def');"
+                  "  if(el.type==='checkbox'){el.checked=(d==='1');}else{el.value=d;}"
+                  "  btn.classList.add('hidden');"
+                  "}"
                   "document.getElementById('otaForm').addEventListener('submit', function(e) {"
                   "  e.preventDefault();"
                   "  var f = document.getElementById('otaFile').files[0];"
@@ -447,11 +529,12 @@ namespace {
 
     String buildAboutHTML() {
         String html;
-        html.reserve(4400);
+        html.reserve(4800);
         html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                   "<title>About - Vehicle Light Controller</title><style>"
                   "body{font-family:Arial,sans-serif;background:#121212;color:#eee;margin:0;padding:15px;line-height:1.45;}"
                   "h2{color:#4db8ff;margin-bottom:5px;}h3{color:#ffcc00;border-bottom:1px solid #333;padding-bottom:4px;margin-top:20px;}"
+                  ".ver{color:#81c784;font-size:0.85em;font-weight:bold;margin-bottom:4px;}"
                   ".timer{color:#aaa;font-size:0.9em;margin-bottom:12px;}"
                   ".nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:15px;align-items:center;}"
                   ".btn{padding:8px 14px;background:#37474f;color:#fff;text-decoration:none;border-radius:5px;font-weight:bold;font-size:0.9em;}"
@@ -462,13 +545,14 @@ namespace {
                   ".row:last-child{border-bottom:none;}.pin{font-family:monospace;color:#81c784;font-weight:bold;}"
                   "</style></head><body>");
 
-        html += F("<h2>ESP32 Multi-Core Vehicle Light Controller</h2>");
-        html += "<div class='timer'>Portal auto-closes in: <b>" + formatRemainingTime() + "</b></div>";
+        html += F("<h2>ESP32 Multi-Core Vehicle Light Controller</h2>"
+                  "<div class='ver'>Firmware Version: v1.1.0</div>");
+        html += buildTimerHeader(false);
         html += buildNavBar("about");
 
         html += F("<h3>System Architecture</h3><div class='card'>"
-                  "<p><b>Core 1 (Inputs, MPU6050 &amp; Event Dispatcher):</b> Handles IRAM GPIO interrupts, button combo timing, 6-axis IMU sensor fusion, and event routing.</p>"
-                  "<p><b>Core 0 (Outputs, Logger &amp; Wi-Fi Portal):</b> Runs deterministic FreeRTOS tasks for Blinkers, Hazards, Brakes, Horn, Running Lights, asynchronous Serial/Buffer logging, and this Wi-Fi portal.</p>"
+                  "<p><b>Core 1 (Inputs, MPU6050 &amp; Event Dispatcher):</b> Handles IRAM GPIO interrupts, button combo timing, 6-axis IMU sensor fusion, event routing, and Light-Sleep power supervision.</p>"
+                  "<p><b>Core 0 (Outputs, UART2, Logger &amp; Wi-Fi Portal):</b> Runs deterministic FreeRTOS tasks for Blinkers, Hazards, Brakes, Horn, Running Lights, external ESP32 UART2 bridge, asynchronous logging, and this Wi-Fi portal.</p>"
                   "<p><b>Storage Layer:</b> Uses <code>Preferences.h</code> (NVS) to save MPU6050 calibration offsets and runtime settings across power cycles.</p>"
                   "</div>");
 
@@ -479,31 +563,38 @@ namespace {
                   "<div class='row'><span>Front Left / Right Outputs</span><span class='pin'>GPIO 32 / GPIO 33</span></div>"
                   "<div class='row'><span>Rear Left / Right Outputs</span><span class='pin'>GPIO 25 / GPIO 26</span></div>"
                   "<div class='row'><span>Running Lights / Horn Relay</span><span class='pin'>GPIO 27 / GPIO 14</span></div>"
+                  "<div class='row'><span>Auxiliary Relay 7 / Relay 8</span><span class='pin'>GPIO 12 / GPIO 13</span></div>"
                   "<div class='row'><span>MPU6050 I2C (SDA / SCL)</span><span class='pin'>GPIO 21 / GPIO 22</span></div>"
+                  "<div class='row'><span>External UART2 (RX / TX)</span><span class='pin'>GPIO 15 / GPIO 23</span></div>"
                   "</div>"
                   "<h3>Button Shortcuts</h3><div class='card'>"
-                  "<p><b>MPU6050 Calibration:</b> Hold Left + Right + Hazard at Ignition ON (or use the button on Settings).</p>"
-                  "<p><b>Launch Web Portal:</b> Press Horn + Hazard together (or auto-launch on Ignition ON).</p>"
+                  "<p><b>MPU6050 Calibration:</b> Hold Left + Right + Hazard at Ignition ON (or hold Hazard + press Left &amp; Right when Ignition Lockout is off, or use the button on Settings).</p>"
+                  "<p><b>Launch Web Portal:</b> Hold Hazard + press Horn (or auto-launch on Ignition ON).</p>"
                   "</div></body></html>");
         return html;
     }
+
         // ========================================================================
     // 2. HTTP Endpoint Handlers
     // ========================================================================
 
     void handleRootPage() {
+        resetPortalTimer();
         s_server.send(200, "text/html", buildConfigHTML());
     }
 
     void handleDiagnosticsPage() {
+        resetPortalTimer();
         s_server.send(200, "text/html", buildDiagnosticsHTML());
     }
 
     void handleAboutPage() {
+        resetPortalTimer();
         s_server.send(200, "text/html", buildAboutHTML());
     }
 
     void handleLogsPage() {
+        resetPortalTimer();
         if (!isBufferLoggingActive()) {
             s_server.sendHeader("Location", "/", true);
             s_server.send(302, "text/plain", "");
@@ -526,6 +617,7 @@ namespace {
     }
 
     void handleLogsClear() {
+        resetPortalTimer();
         if (!isBufferLoggingActive()) {
             s_server.send(403, "text/plain", "Buffer logging disabled");
             return;
@@ -538,7 +630,6 @@ namespace {
         static char json[1536];
         size_t pos = 0;
 
-        const uint32_t remSec   = getRemainingSeconds();
         const uint32_t freeHeap = ESP.getFreeHeap();
 
         auto appendFmt = [&](const char* fmt, ...) {
@@ -563,15 +654,16 @@ namespace {
         const uint8_t              inMsk  = inputs.getRawMask();
         const MpuCalibrationData   cal    = mpuSensor.getCalibrationData();
 
-        appendFmt("{\"remTime\":\"%um %us\",\"uptime\":\"%us\",\"heap\":\"%u bytes\",\"heapWarn\":%s,",
-                  static_cast<unsigned>(remSec / 60), static_cast<unsigned>(remSec % 60),
+        const String remStr = formatRemainingTime();
+        appendFmt("{\"remTime\":\"%s\",\"uptime\":\"%us\",\"heap\":\"%u bytes\",\"heapWarn\":%s,",
+                  remStr.c_str(),
                   static_cast<unsigned>(millis() / 1000),
                   static_cast<unsigned>(freeHeap),
                   (freeHeap < 20000) ? "true" : "false");
 
         appendFmt("\"stkInput\":%u,\"stkMpu\":%u,\"stkEvent\":%u,\"stkSuper\":%u,"
                   "\"stkBlink\":%u,\"stkHaz\":%u,\"stkBrake\":%u,\"stkHorn\":%u,"
-                  "\"stkIgn\":%u,\"stkPortal\":%u,\"stkLog\":%u,\"stkWdt0\":%u,",
+                  "\"stkIgn\":%u,\"stkAux\":%u,\"stkPortal\":%u,\"stkLog\":%u,\"stkUart\":%u,\"stkWdt0\":%u,",
                   static_cast<unsigned>(inputs.stackWordsRemaining()),
                   static_cast<unsigned>(mpuSensor.stackWordsRemaining()),
                   static_cast<unsigned>(events.stackWordsRemaining()),
@@ -581,8 +673,10 @@ namespace {
                   static_cast<unsigned>(outStk.brakeWords),
                   static_cast<unsigned>(outStk.hornWords),
                   static_cast<unsigned>(outStk.ignitionWords),
+                  static_cast<unsigned>(outStk.auxRelayWords),
                   static_cast<unsigned>(portalWords),
                   static_cast<unsigned>(sysLog.stackWordsRemaining()),
+                  static_cast<unsigned>(extUart.stackWordsRemaining()),
                   static_cast<unsigned>(supStk.core0WdtWords));
 
         appendFmt("\"brakeReq\":\"%s\",\"hazActive\":\"%s\",\"mpuBrake\":\"%s\",",
@@ -603,13 +697,15 @@ namespace {
                   cal.accelBiasX, cal.accelBiasY, cal.accelBiasZ,
                   cal.gyroBiasX, cal.gyroBiasY, cal.gyroBiasZ);
 
-        appendFmt("\"oFL\":%s,\"oFR\":%s,\"oRL\":%s,\"oRR\":%s,\"oRun\":%s,\"oHorn\":%s,",
+        appendFmt("\"oFL\":%s,\"oFR\":%s,\"oRL\":%s,\"oRR\":%s,\"oRun\":%s,\"oHorn\":%s,\"oR7\":%s,\"oR8\":%s,",
                   outSt.frontLeft ? "true" : "false",
                   outSt.frontRight ? "true" : "false",
                   outSt.rearLeft ? "true" : "false",
                   outSt.rearRight ? "true" : "false",
                   outSt.running ? "true" : "false",
-                  outSt.horn ? "true" : "false");
+                  outSt.horn ? "true" : "false",
+                  outSt.relay7 ? "true" : "false",
+                  outSt.relay8 ? "true" : "false");
 
         appendFmt("\"bLeft\":%s,\"bRight\":%s,\"bHaz\":%s,\"bHorn\":%s,\"bBrake\":%s,\"bIgn\":%s}",
                   (inMsk & kMaskLeft) ? "true" : "false",
@@ -623,6 +719,7 @@ namespace {
     }
 
     void handleSavePage() {
+        resetPortalTimer();
         // 1. Boolean Feature Toggles
         useIgnition        = s_server.hasArg("useIgn");
         useRunningLights   = s_server.hasArg("useRun");
@@ -633,6 +730,7 @@ namespace {
         useLightSleep      = s_server.hasArg("useSlp");
         useLogging         = s_server.hasArg("useLog");
         autoLaunchWebOnIgn = s_server.hasArg("webIgn");
+        useExtUart         = s_server.hasArg("useUart");
 
         // Running Lights require useIgnition == true AND physical Ignition ON;
         // enforce Ignition-OFF turn-signal lockout immediately if useIgnition is active
@@ -674,32 +772,31 @@ namespace {
             AP_PASS = s_server.arg("apPass");
         }
         if (s_server.hasArg("webTmo")) {
-            const uint32_t t = static_cast<uint32_t>(s_server.arg("webTmo").toInt());
-            portalTimeoutMs = (t < kMinPortalTimeoutMs) ? kMinPortalTimeoutMs : t;
+            const uint32_t t = secStrToMs(s_server.arg("webTmo"));
+            portalTimeoutMs = (t == 0) ? 0 : ((t < kMinPortalTimeoutMs) ? kMinPortalTimeoutMs : t);
         }
 
-        // 4. Timings & Counts
-        if (s_server.hasArg("comboMs"))  comboWindowMs            = s_server.arg("comboMs").toInt();
-        if (s_server.hasArg("cfgIgnMs")) configIgnWindowMs        = s_server.arg("cfgIgnMs").toInt();
+        // 4. Timings & Counts (Converted from seconds to milliseconds)
+        if (s_server.hasArg("comboMs"))  comboWindowMs            = secStrToMs(s_server.arg("comboMs"));
+        if (s_server.hasArg("calIgnMs")) calIgnWindowMs           = secStrToMs(s_server.arg("calIgnMs"));
         if (s_server.hasArg("slpDlyMs")) {
-            const uint32_t d = static_cast<uint32_t>(s_server.arg("slpDlyMs").toInt());
+            const uint32_t d = secStrToMs(s_server.arg("slpDlyMs"));
             sleepDelayMs = (d < 500) ? 500 : d;
         }
-        if (s_server.hasArg("blkRate"))  blinkerRateMs            = s_server.arg("blkRate").toInt();
-        if (s_server.hasArg("hazRate"))  hazardRateMs             = s_server.arg("hazRate").toInt();
-        if (s_server.hasArg("blkShPrs")) blinkerShortPressMaxMs   = s_server.arg("blkShPrs").toInt();
-        if (s_server.hasArg("blkMdPrs")) blinkerMedPressMaxMs     = s_server.arg("blkMdPrs").toInt();
-        if (s_server.hasArg("blkShDur")) blinkerShortDurationMs   = s_server.arg("blkShDur").toInt();
-        if (s_server.hasArg("blkMdDur")) blinkerMedDurationMs     = s_server.arg("blkMdDur").toInt();
-        if (s_server.hasArg("brkFlRt"))  brakeFlashRateMs         = s_server.arg("brkFlRt").toInt();
-        if (s_server.hasArg("brkFlDur")) brakeFlashDurationMs     = s_server.arg("brkFlDur").toInt();
-        if (s_server.hasArg("emgFlRt"))  emergencyFlashRateMs     = s_server.arg("emgFlRt").toInt();
-        if (s_server.hasArg("emgFlDur")) emergencyFlashDurationMs = s_server.arg("emgFlDur").toInt();
+        if (s_server.hasArg("blkRate"))  blinkerRateMs            = secStrToMs(s_server.arg("blkRate")) / 2;
+        if (s_server.hasArg("hazRate"))  hazardRateMs             = secStrToMs(s_server.arg("hazRate")) / 2;
+        if (s_server.hasArg("blkShPrs")) blinkerShortPressMaxMs   = secStrToMs(s_server.arg("blkShPrs"));
+        if (s_server.hasArg("blkMdPrs")) blinkerMedPressMaxMs     = secStrToMs(s_server.arg("blkMdPrs"));
+        if (s_server.hasArg("blkShDur")) blinkerShortDurationMs   = secStrToMs(s_server.arg("blkShDur"));
+        if (s_server.hasArg("blkMdDur")) blinkerMedDurationMs     = secStrToMs(s_server.arg("blkMdDur"));
+        if (s_server.hasArg("brkFlRt"))  brakeFlashRateMs         = secStrToMs(s_server.arg("brkFlRt")) / 2;
+        if (s_server.hasArg("brkFlDur")) brakeFlashDurationMs     = secStrToMs(s_server.arg("brkFlDur"));
+        if (s_server.hasArg("emgFlRt"))  emergencyFlashRateMs     = secStrToMs(s_server.arg("emgFlRt")) / 2;
+        if (s_server.hasArg("emgFlDur")) emergencyFlashDurationMs = secStrToMs(s_server.arg("emgFlDur"));
         if (s_server.hasArg("hazDuty")) {
             const int d = s_server.arg("hazDuty").toInt();
-            hazardBrakeDutyPercent = (d < 0) ? 0 : ((d > 100) ? 100 : static_cast<uint8_t>(d));
+            hazardBrakeDutyPercent = (d < 15) ? 15 : ((d > 85) ? 85 : static_cast<uint8_t>(d));
         }
-
         // 5. MPU6050 Settings
         if (s_server.hasArg("vehYDir"))  vehicleYDirection        = (s_server.arg("vehYDir").toFloat() < 0.0f) ? -1.0f : 1.0f;
         if (s_server.hasArg("calSamp")) {
@@ -711,11 +808,11 @@ namespace {
         if (s_server.hasArg("brkOnTh"))  mpuBrakeOnThreshold      = s_server.arg("brkOnTh").toFloat();
         if (s_server.hasArg("brkOffTh")) mpuBrakeOffThreshold     = s_server.arg("brkOffTh").toFloat();
         if (s_server.hasArg("emgTh"))    mpuEmergencyThreshold    = s_server.arg("emgTh").toFloat();
-        if (s_server.hasArg("brkCnfMs")) mpuBrakeConfirmMs        = s_server.arg("brkCnfMs").toInt();
-        if (s_server.hasArg("emgCnfMs")) mpuEmergencyConfirmMs    = s_server.arg("emgCnfMs").toInt();
-        if (s_server.hasArg("brkRelMs")) mpuBrakeReleaseMs        = s_server.arg("brkRelMs").toInt();
+        if (s_server.hasArg("brkCnfMs")) mpuBrakeConfirmMs        = secStrToMs(s_server.arg("brkCnfMs"));
+        if (s_server.hasArg("emgCnfMs")) mpuEmergencyConfirmMs    = secStrToMs(s_server.arg("emgCnfMs"));
+        if (s_server.hasArg("brkRelMs")) mpuBrakeReleaseMs        = secStrToMs(s_server.arg("brkRelMs"));
         if (s_server.hasArg("yawDeg"))   mpuYawCancelDeg          = s_server.arg("yawDeg").toFloat();
-        if (s_server.hasArg("trnRstMs")) mpuTurnResetMs           = s_server.arg("trnRstMs").toInt();
+        if (s_server.hasArg("trnRstMs")) mpuTurnResetMs           = secStrToMs(s_server.arg("trnRstMs"));
 
         const String action = s_server.arg("action");
         String msg;
@@ -732,6 +829,7 @@ namespace {
     }
 
     void handleCalibratePage() {
+        resetPortalTimer();
         if (!mpuSensor.isAvailable()) {
             s_server.send(200, "text/html", buildConfigHTML("ERROR: MPU6050 sensor disabled or not detected on I2C bus."));
             return;
@@ -745,12 +843,14 @@ namespace {
     }
 
     void handleResetDefaultsPage() {
+        resetPortalTimer();
         storage.resetDefaults();
         s_server.send(200, "text/html", buildConfigHTML("SUCCESS: All settings reset to factory defaults and saved to Flash!"));
     }
 
     void handleRebootPage() {
         sysLog.warn(TAG, "Remote reboot requested via Web Portal");
+        outputs.allOff();
 
         String html = F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
                         "<meta http-equiv='refresh' content='5;url=/'>"
@@ -765,7 +865,6 @@ namespace {
 
         s_server.send(200, "text/html", html);
         vTaskDelay(pdMS_TO_TICKS(500));
-        outputs.allOff();
         Serial.flush();
         ESP.restart();
     }
@@ -835,6 +934,7 @@ namespace {
 
 
     void handleCaptiveRedirect() {
+        resetPortalTimer();
         s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
         s_server.send(302, "text/plain", "");
     }
@@ -843,7 +943,7 @@ namespace {
     // ========================================================================
 
     void runPortalTask(void* arg) {
-        if (portalTimeoutMs < kMinPortalTimeoutMs) {
+        if (portalTimeoutMs != 0 && portalTimeoutMs < kMinPortalTimeoutMs) {
             portalTimeoutMs = kMinPortalTimeoutMs;
         }
 
@@ -876,14 +976,19 @@ namespace {
         s_server.onNotFound(handleCaptiveRedirect);
         s_server.begin();
 
-        sysLog.info(TAG, "Captive Wi-Fi Portal active (SSID: %s | IP: %s | Timeout: %lu s)",
-                    AP_SSID.c_str(), WiFi.softAPIP().toString().c_str(), portalTimeoutMs / 1000);
+        if (portalTimeoutMs == 0) {
+            sysLog.info(TAG, "Captive Wi-Fi Portal active (SSID: %s | IP: %s | Timeout: Never)",
+                        AP_SSID.c_str(), WiFi.softAPIP().toString().c_str());
+        } else {
+            sysLog.info(TAG, "Captive Wi-Fi Portal active (SSID: %s | IP: %s | Timeout: %lu s)",
+                        AP_SSID.c_str(), WiFi.softAPIP().toString().c_str(), portalTimeoutMs / 1000);
+        }
 
         while (true) {
             bool shouldExit = false;
             if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                shouldExit = !s_otaInProgress &&
-                             (s_stopRequested || (millis() - s_portalStartTimeMs >= portalTimeoutMs));
+                const bool timedOut = (portalTimeoutMs > 0) && (millis() - s_portalStartTimeMs >= portalTimeoutMs);
+                shouldExit = !s_otaInProgress && (s_stopRequested || timedOut);
                 xSemaphoreGive(s_portalMutex);
             }
             if (shouldExit) {
@@ -894,7 +999,6 @@ namespace {
             s_server.handleClient();
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-
 
         sysLog.info(TAG, "Shutting down Wi-Fi Portal...");
         s_dnsServer.stop();
@@ -909,7 +1013,6 @@ namespace {
         }
         vTaskDelete(nullptr);
     }
-
 
 } // namespace
 

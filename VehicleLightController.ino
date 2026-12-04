@@ -7,6 +7,7 @@
 #include "dispatcher.hpp"
 #include "web_portal.hpp"
 #include "supervisor.hpp"
+#include "uart.hpp"
 
 namespace {
     constexpr const char* TAG = "BOOT";
@@ -50,6 +51,7 @@ void setup() {
           vTaskDelay(pdMS_TO_TICKS(1000));
       }
   }
+
   // 7. Launch power profile & ESP32 Light-Sleep supervisor task
   if (supervisor.begin() != ESP_OK) {
     sysLog.error(TAG, "Fatal: Failed to initialize power supervisor!");
@@ -58,10 +60,22 @@ void setup() {
     }
   }
 
-  // 8. Running Lights require useIgnition == true AND physical Ignition ON;
+  // 8. Initialize external ESP32-to-ESP32 UART2 (Serial2) link
+  if (extUart.begin() != ESP_OK) {
+      sysLog.error(TAG, "Fatal: Failed to initialize Serial2!");
+      while (true) {
+          vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+  }
+
+  // 9. Running Lights require useIgnition == true AND physical Ignition ON;
   //    auto-launch Web Portal at boot when standalone (!useIgnition) or Ignition ON
-  const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
+  const uint8_t bootMask = inputs.getRawMask();
+  const bool ignPinOn    = (bootMask & kMaskIgnition) != 0;
+  const bool brakePinOn  = (bootMask & kMaskBrake) != 0;
   outputs.setIgnition(useIgnition && ignPinOn);
+  extUart.sendCommand(ignPinOn ? CMD_IGNITION_ON : CMD_IGNITION_OFF);
+  extUart.sendCommand(((!useIgnition || ignPinOn) && brakePinOn) ? CMD_BRAKE_ON : CMD_BRAKE_OFF);
 
   if (autoLaunchWebOnIgn && (!useIgnition || ignPinOn)) {
       webPortal.start();

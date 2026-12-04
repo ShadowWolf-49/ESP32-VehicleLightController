@@ -9,51 +9,8 @@
 namespace {
     constexpr const char* TAG             = "STORAGE";
     constexpr const char* NVS_NAMESPACE   = "VLC_Cfg";
-    constexpr uint32_t    kMinPortalMs    = 180000; // Minimum allowed portal timeout (180 sec)
+    constexpr uint32_t    kMinPortalMs    = 180000; // Minimum allowed portal timeout (180 sec, 0 = never)
     constexpr uint32_t    kMinSleepDlyMs  = 500;    // Minimum allowed Light Sleep idle delay (0.5 sec)
-
-    struct FactoryDefaults {
-        bool           captured = false;
-        HazardOffStyle hazardOffStyle;
-        bool           useIgnition;
-        uint32_t       comboWindowMs;
-        uint32_t       configIgnWindowMs;
-        bool           useLogging;
-        LogLevel       logLevel;
-        LogTarget      logTarget;
-        bool           useMPU;
-        bool           useMPUBrake;
-        bool           useMPUTurnSignal;
-        float          vehicleYDirection;
-        uint16_t       mpuCalSamples;
-        float          mpuBrakeOnThreshold;
-        float          mpuBrakeOffThreshold;
-        float          mpuEmergencyThreshold;
-        uint32_t       mpuBrakeConfirmMs;
-        uint32_t       mpuEmergencyConfirmMs;
-        uint32_t       mpuBrakeReleaseMs;
-        float          mpuYawCancelDeg;
-        uint32_t       mpuTurnResetMs;
-        uint32_t       blinkerRateMs;
-        uint32_t       hazardRateMs;
-        uint32_t       blinkerShortPressMaxMs;
-        uint32_t       blinkerMedPressMaxMs;
-        uint32_t       blinkerShortDurationMs;
-        uint32_t       blinkerMedDurationMs;
-        uint32_t       brakeFlashRateMs;
-        uint32_t       brakeFlashDurationMs;
-        uint32_t       emergencyFlashRateMs;
-        uint32_t       emergencyFlashDurationMs;
-        uint8_t        hazardBrakeDutyPercent;
-        bool           useRunningLights;
-        bool           useBrakelights;
-        String         apSsid;
-        String         apPass;
-        bool           autoLaunchWebOnIgn;
-        uint32_t       portalTimeoutMs;
-        bool           useLightSleep;
-        uint32_t       sleepDelayMs;
-    };
 
     FactoryDefaults s_defaults;
 
@@ -63,7 +20,7 @@ namespace {
         s_defaults.hazardOffStyle           = hazardOffStyle;
         s_defaults.useIgnition              = useIgnition;
         s_defaults.comboWindowMs            = comboWindowMs;
-        s_defaults.configIgnWindowMs        = configIgnWindowMs;
+        s_defaults.calIgnWindowMs           = calIgnWindowMs;
         s_defaults.useLogging               = useLogging;
         s_defaults.logLevel                 = logLevel;
         s_defaults.logTarget                = logTarget;
@@ -99,10 +56,11 @@ namespace {
         s_defaults.portalTimeoutMs          = portalTimeoutMs;
         s_defaults.useLightSleep            = useLightSleep;
         s_defaults.sleepDelayMs             = sleepDelayMs;
+        s_defaults.useExtUart               = useExtUart;
     }
 
     void enforceBounds() {
-        if (portalTimeoutMs < kMinPortalMs) {
+        if (portalTimeoutMs != 0 && portalTimeoutMs < kMinPortalMs) {
             portalTimeoutMs = kMinPortalMs;
         }
         if (sleepDelayMs < kMinSleepDlyMs) {
@@ -113,14 +71,16 @@ namespace {
         } else if (mpuCalSamples > kMpuMaxCalSamples) {
             mpuCalSamples = kMpuMaxCalSamples;
         }
-        if (hazardBrakeDutyPercent > 100) {
-            hazardBrakeDutyPercent = 100;
-        }
         if (AP_SSID.length() == 0) {
             AP_SSID = "Vehicle_Light_Config";
         }
         if (AP_PASS.length() < 8) {
             AP_PASS = "12345678";
+        }
+        if (hazardBrakeDutyPercent < 15) {
+            hazardBrakeDutyPercent = 15;
+        } else if (hazardBrakeDutyPercent > 85) {
+            hazardBrakeDutyPercent = 85;
         }
     }
 
@@ -145,7 +105,7 @@ void ConfigStorage::begin() const {
     hazardOffStyle           = static_cast<HazardOffStyle>(prefs.getUChar("hazStyle", static_cast<uint8_t>(hazardOffStyle)));
     useIgnition              = prefs.getBool("useIgn", useIgnition);
     comboWindowMs            = prefs.getULong("comboMs", comboWindowMs);
-    configIgnWindowMs        = prefs.getULong("cfgIgnMs", configIgnWindowMs);
+    calIgnWindowMs           = prefs.getULong("cfgIgnMs", calIgnWindowMs);
     useLogging               = prefs.getBool("useLog", useLogging);
     logLevel                 = static_cast<LogLevel>(prefs.getUChar("logLvl", static_cast<uint8_t>(logLevel)));
     logTarget                = static_cast<LogTarget>(prefs.getUChar("logTgt", static_cast<uint8_t>(logTarget)));
@@ -181,6 +141,7 @@ void ConfigStorage::begin() const {
     portalTimeoutMs          = prefs.getULong("webTmo", portalTimeoutMs);
     useLightSleep            = prefs.getBool("useSlp", useLightSleep);
     sleepDelayMs             = prefs.getULong("slpDlyMs", sleepDelayMs);
+    useExtUart               = prefs.getBool("useExtUart", useExtUart);
 
     prefs.end();
     enforceBounds();
@@ -195,7 +156,7 @@ void ConfigStorage::save() const {
     prefs.putUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
     prefs.putBool("useIgn",     useIgnition);
     prefs.putULong("comboMs",   comboWindowMs);
-    prefs.putULong("cfgIgnMs",  configIgnWindowMs);
+    prefs.putULong("cfgIgnMs",  calIgnWindowMs);
     prefs.putBool("useLog",     useLogging);
     prefs.putUChar("logLvl",    static_cast<uint8_t>(logLevel));
     prefs.putUChar("logTgt",    static_cast<uint8_t>(logTarget));
@@ -231,6 +192,7 @@ void ConfigStorage::save() const {
     prefs.putULong("webTmo",    portalTimeoutMs);
     prefs.putBool("useSlp",     useLightSleep);
     prefs.putULong("slpDlyMs",  sleepDelayMs);
+    prefs.putBool("useExtUart", useExtUart);
     prefs.end();
 
     sysLog.info(TAG, "Saved configuration to NVS flash");
@@ -242,7 +204,7 @@ void ConfigStorage::resetDefaults() const {
     hazardOffStyle           = s_defaults.hazardOffStyle;
     useIgnition              = s_defaults.useIgnition;
     comboWindowMs            = s_defaults.comboWindowMs;
-    configIgnWindowMs        = s_defaults.configIgnWindowMs;
+    calIgnWindowMs           = s_defaults.calIgnWindowMs;
     useLogging               = s_defaults.useLogging;
     logLevel                 = s_defaults.logLevel;
     logTarget                = s_defaults.logTarget;
@@ -278,6 +240,7 @@ void ConfigStorage::resetDefaults() const {
     portalTimeoutMs          = s_defaults.portalTimeoutMs;
     useLightSleep            = s_defaults.useLightSleep;
     sleepDelayMs             = s_defaults.sleepDelayMs;
+    useExtUart               = s_defaults.useExtUart;
     save();
 
     const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
@@ -292,4 +255,9 @@ void ConfigStorage::resetDefaults() const {
     }
 
     sysLog.info(TAG, "Restored factory defaults and saved to NVS");
+}
+
+FactoryDefaults ConfigStorage::getDefaults() const {
+    captureFactoryDefaultsOnce();
+    return s_defaults;
 }

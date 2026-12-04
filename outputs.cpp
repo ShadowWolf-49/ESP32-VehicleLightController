@@ -18,6 +18,7 @@ namespace {
     TaskHandle_t s_brakeTaskHandle    = nullptr; // Handle for brake_task
     TaskHandle_t s_hornTaskHandle     = nullptr; // Handle for horn_task
     TaskHandle_t s_ignitionTaskHandle = nullptr; // Handle for ignition_task
+    TaskHandle_t s_auxRelayTaskHandle = nullptr; // Handle for aux_relay_task
 
     SemaphoreHandle_t s_gpioMutex     = nullptr; // Mutex protecting shared corner GPIO updates
     SemaphoreHandle_t s_brakeCmdMutex = nullptr; // Mutex protecting atomic BrakeCommand read-modify-write
@@ -47,6 +48,8 @@ namespace {
     QueueHandle_t s_brakeCmdMailbox    = nullptr; // 1-item mailbox holding BrakeCommand
     QueueHandle_t s_hornCmdMailbox     = nullptr; // 1-item mailbox holding bool (horn relay ON)
     QueueHandle_t s_ignitionCmdMailbox = nullptr; // 1-item mailbox holding bool (ignition ON)
+    QueueHandle_t s_relay7CmdMailbox   = nullptr; // 1-item mailbox holding bool (Relay 7 ON)
+    QueueHandle_t s_relay8CmdMailbox   = nullptr; // 1-item mailbox holding bool (Relay 8 ON)
 
     // Resolved Output State Mailboxes (Written by each task, read by corner arbitrator)
     struct BlinkerOutState {
@@ -56,8 +59,9 @@ namespace {
     };
 
     struct HazardOutState {
-        bool active  = false; // True while hazard mode is engaged
-        bool flashOn = false; // Current flash phase (true = lamp lit, false = dark)
+        bool     active       = false; // True while hazard mode is engaged
+        bool     flashOn      = false; // Current flash phase (true = lamp lit, false = dark)
+        uint32_t phaseStartMs = 0;     // Exact timestamp when current ON or OFF half-period started
     };
 
     struct BrakeOutState {
@@ -183,15 +187,15 @@ namespace {
         uint32_t   runStartMs   = 0;
         uint32_t   runLimitMs   = 0; // 0 = indefinite until canceled
 
-        BlinkerCommand prevCmd;
+        BlinkerCommand cmd;
 
         while (true) {
-            const uint32_t       now = millis();
-            const BlinkerCommand cmd = peekMailbox(s_blinkerCmdMailbox, BlinkerCommand{});
+            const uint32_t now = millis();
 
-            // Detect new command arrival
-            if (cmd.seq != prevCmd.seq) {
-                prevCmd = cmd;
+            // Drain every queued blinker command in FIFO order so back-to-back
+            // press + quick-tap release events never overwrite each other
+            while (s_blinkerCmdMailbox != nullptr &&
+                   xQueueReceive(s_blinkerCmdMailbox, &cmd, 0) == pdTRUE) {
 
                 if (cmd.type == BLINK_CMD_OFF) {
                     side       = SIDE_NONE;
@@ -275,9 +279,10 @@ namespace {
 
             if (!active) {
                 if (wasActive) {
-                    wasActive = false;
-                    phaseOn   = false;
-                    writeMailbox(s_hazardOutMailbox, HazardOutState{false, false});
+                    wasActive    = false;
+                    phaseOn      = false;
+                    phaseStartMs = 0;
+                    writeMailbox(s_hazardOutMailbox, HazardOutState{false, false, 0});
                     applyCornerLights();
                 }
             } else {
@@ -285,12 +290,12 @@ namespace {
                     wasActive    = true;
                     phaseOn      = true;
                     phaseStartMs = now;
-                    writeMailbox(s_hazardOutMailbox, HazardOutState{true, true});
+                    writeMailbox(s_hazardOutMailbox, HazardOutState{true, true, phaseStartMs});
                     applyCornerLights();
                 } else if (now - phaseStartMs >= hazardRateMs) {
                     phaseStartMs = now;
                     phaseOn      = !phaseOn;
-                    writeMailbox(s_hazardOutMailbox, HazardOutState{true, phaseOn});
+                    writeMailbox(s_hazardOutMailbox, HazardOutState{true, phaseOn, phaseStartMs});
                     applyCornerLights();
                 }
             }
@@ -312,8 +317,6 @@ namespace {
      *        - Standard Brake (Hazards OFF): Flashes for brakeFlashDurationMs, then solid ON.
      */
     void runBrakeTask(void* arg) {
-        constexpr uint32_t kHazardPwmPeriodMs = 20; // 50 Hz duty-cycle modulation when hazards are active
-
         bool          wasBraking   = false;
         bool          wasEmergency = false;
         uint32_t      brakeStartMs = 0;
@@ -334,8 +337,8 @@ namespace {
                 wasEmergency      = false;
                 nextOut.outputLit = false;
             }
-            // Mode A: While Hazards are active, modulate at hazardBrakeDutyPercent% ON / (100 - %)% OFF.
-            // Mark flash timers as elapsed so turning hazards OFF mid-stop goes straight to solid ON.
+            // Mode A: While Hazards are active, modulate rear brake lamps at hazardBrakeDutyPercent%
+            // locked directly to runHazardTask's live ON/OFF phase so it never drifts.
             else if (haz.active) {
                 wasBraking   = true;
                 brakeStartMs = now - brakeFlashDurationMs;
@@ -346,9 +349,16 @@ namespace {
                     wasEmergency = false;
                 }
 
-                const uint8_t  duty     = (hazardBrakeDutyPercent > 100) ? 100 : hazardBrakeDutyPercent;
-                const uint32_t onTimeMs = (kHazardPwmPeriodMs * duty) / 100;
-                nextOut.outputLit = ((now % kHazardPwmPeriodMs) < onTimeMs);
+                const uint32_t halfMs      = (hazardRateMs > 0) ? hazardRateMs : 400;
+                const uint32_t fullCycleMs = halfMs * 2;
+                const uint8_t  duty        = (hazardBrakeDutyPercent < 15) ? 15 : ((hazardBrakeDutyPercent > 85) ? 85 : hazardBrakeDutyPercent);
+                const uint32_t onTimeMs    = (fullCycleMs * duty) / 100;
+
+                uint32_t phaseElapsed = now - haz.phaseStartMs;
+                if (phaseElapsed > halfMs) phaseElapsed = halfMs;
+                const uint32_t cyclePos = haz.flashOn ? phaseElapsed : (halfMs + phaseElapsed);
+
+                nextOut.outputLit = (cyclePos < onTimeMs);
             }
             // Mode B: Normal operation (Hazards OFF) -> Standard or Emergency flash-to-solid
             else {
@@ -389,11 +399,9 @@ namespace {
                 applyCornerLights();
             }
 
-            // Run at 2 ms cadence during hazard duty-cycle modulation for smooth PWM, 10 ms otherwise
-            vTaskDelay(pdMS_TO_TICKS((anyBrake && haz.active) ? 2 : 10));
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
-
 
     // ========================================================================
     // 6. Task 4: Horn Task (Controls OutHorn Relay Only)
@@ -435,6 +443,30 @@ namespace {
         }
     }
 
+    void runAuxRelayTask(void* arg) {
+        bool prevR7 = false;
+        bool prevR8 = false;
+
+        while (true) {
+            const bool r7Req = peekMailbox(s_relay7CmdMailbox, false);
+            const bool r8Req = peekMailbox(s_relay8CmdMailbox, false);
+
+            const bool r7Lit = (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) && r7Req;
+            const bool r8Lit = (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) && r8Req;
+
+            if (r7Lit != prevR7) {
+                prevR7 = r7Lit;
+                writePin(OutRelay7, r7Lit);
+            }
+            if (r8Lit != prevR8) {
+                prevR8 = r8Lit;
+                writePin(OutRelay8, r8Lit);
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+
 } // namespace
 // ============================================================================
 // 8. Public OutputController Interface (Global Instance)
@@ -445,7 +477,7 @@ esp_err_t OutputController::begin() const {
     // 1. Create GPIO arbitrator mutex, brake command mutex, and 1-item FreeRTOS mailboxes
     s_gpioMutex          = xSemaphoreCreateMutex();
     s_brakeCmdMutex      = xSemaphoreCreateMutex();
-    s_blinkerCmdMailbox  = xQueueCreate(1, sizeof(BlinkerCommand));
+    s_blinkerCmdMailbox  = xQueueCreate(4, sizeof(BlinkerCommand));
     s_hazardCmdMailbox   = xQueueCreate(1, sizeof(bool));
     s_brakeCmdMailbox    = xQueueCreate(1, sizeof(BrakeCommand));
     s_hornCmdMailbox     = xQueueCreate(1, sizeof(bool));
@@ -454,6 +486,8 @@ esp_err_t OutputController::begin() const {
     s_hazardOutMailbox   = xQueueCreate(1, sizeof(HazardOutState));
     s_brakeOutMailbox    = xQueueCreate(1, sizeof(BrakeOutState));
     s_calFlashMailbox    = xQueueCreate(1, sizeof(bool));
+    s_relay7CmdMailbox   = xQueueCreate(1, sizeof(bool));
+    s_relay8CmdMailbox   = xQueueCreate(1, sizeof(bool));
 
     if (!s_gpioMutex || !s_brakeCmdMutex || !s_blinkerCmdMailbox || !s_hazardCmdMailbox ||
         !s_brakeCmdMailbox || !s_hornCmdMailbox || !s_ignitionCmdMailbox ||
@@ -462,7 +496,6 @@ esp_err_t OutputController::begin() const {
         return ESP_ERR_NO_MEM;
     }
 
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{});
     writeMailbox(s_hazardCmdMailbox, false);
     writeMailbox(s_brakeCmdMailbox, BrakeCommand{});
     writeMailbox(s_hornCmdMailbox, false);
@@ -471,6 +504,8 @@ esp_err_t OutputController::begin() const {
     writeMailbox(s_hazardOutMailbox, HazardOutState{});
     writeMailbox(s_brakeOutMailbox, BrakeOutState{});
     writeMailbox(s_calFlashMailbox, false);
+    writeMailbox(s_relay7CmdMailbox, false);
+    writeMailbox(s_relay8CmdMailbox, false);
 
     // 2. Configure all 6 output GPIO pins and drive them to safe OFF immediately
     uint64_t pinBitMask = 0;
@@ -495,51 +530,55 @@ esp_err_t OutputController::begin() const {
         writePin(*outputPins[i], false);
     }
 
-    // 3. Spawn all 5 dedicated output tasks pinned to their configured cores
-    if (xTaskCreatePinnedToCore(&runBlinkerTask, "blinker_task", kBlinkerTaskStack, nullptr,
-                                kBlinkerTaskPriority, &s_blinkerTaskHandle, kBlinkerTaskCore) != pdPASS ||
-        xTaskCreatePinnedToCore(&runHazardTask, "hazard_task", kHazardTaskStack, nullptr,
-                                kHazardTaskPriority, &s_hazardTaskHandle, kHazardTaskCore) != pdPASS ||
-        xTaskCreatePinnedToCore(&runBrakeTask, "brake_task", kBrakeTaskStack, nullptr,
-                                kBrakeTaskPriority, &s_brakeTaskHandle, kBrakeTaskCore) != pdPASS ||
-        xTaskCreatePinnedToCore(&runHornTask, "horn_task", kHornTaskStack, nullptr,
-                                kHornTaskPriority, &s_hornTaskHandle, kHornTaskCore) != pdPASS ||
-        xTaskCreatePinnedToCore(&runIgnitionTask, "ignition_task", kIgnitionTaskStack, nullptr,
-                                kIgnitionTaskPriority, &s_ignitionTaskHandle, kIgnitionTaskCore) != pdPASS) {
-        sysLog.error(TAG, "Failed to create one or more output tasks");
-        return ESP_ERR_NO_MEM;
-    }
+// 3. Spawn all 6 dedicated output tasks pinned to their configured cores
+if (xTaskCreatePinnedToCore(&runBlinkerTask, "blinker_task", kBlinkerTaskStack, nullptr,
+                            kBlinkerTaskPriority, &s_blinkerTaskHandle, kBlinkerTaskCore) != pdPASS ||
+    xTaskCreatePinnedToCore(&runHazardTask, "hazard_task", kHazardTaskStack, nullptr,
+                            kHazardTaskPriority, &s_hazardTaskHandle, kHazardTaskCore) != pdPASS ||
+    xTaskCreatePinnedToCore(&runBrakeTask, "brake_task", kBrakeTaskStack, nullptr,
+                            kBrakeTaskPriority, &s_brakeTaskHandle, kBrakeTaskCore) != pdPASS ||
+    xTaskCreatePinnedToCore(&runHornTask, "horn_task", kHornTaskStack, nullptr,
+                            kHornTaskPriority, &s_hornTaskHandle, kHornTaskCore) != pdPASS ||
+    xTaskCreatePinnedToCore(&runIgnitionTask, "ignition_task", kIgnitionTaskStack, nullptr,
+                            kIgnitionTaskPriority, &s_ignitionTaskHandle, kIgnitionTaskCore) != pdPASS ||
+    xTaskCreatePinnedToCore(&runAuxRelayTask, "aux_relay_task", kAuxRelayTaskStack, nullptr,
+                            kAuxRelayTaskPriority, &s_auxRelayTaskHandle, kAuxRelayTaskCore) != pdPASS) {
+    sysLog.error(TAG, "Failed to create one or more output tasks");
+    return ESP_ERR_NO_MEM;
+}
 
     sysLog.info(TAG, "Initialized 5 output tasks (%u channels)", NUM_OUTPUTS);
     return ESP_OK;
 }
 
-namespace {
-    uint8_t nextBlinkerSeq() {
-        static uint8_t s_seq = 0;
-        return ++s_seq;
+void enqueueBlinkerCmd(BlinkerCmdType type, uint32_t durationMs = 0) {
+    if (s_blinkerCmdMailbox != nullptr) {
+        const BlinkerCommand cmd{type, durationMs, 0};
+        xQueueSend(s_blinkerCmdMailbox, &cmd, 0);
     }
 }
 
-
 void OutputController::setLeftSignal() const noexcept {
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{BLINK_CMD_LEFT, 0, nextBlinkerSeq()});
+    enqueueBlinkerCmd(BLINK_CMD_LEFT);
 }
 
 void OutputController::setRightSignal() const noexcept {
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{BLINK_CMD_RIGHT, 0, nextBlinkerSeq()});
+    enqueueBlinkerCmd(BLINK_CMD_RIGHT);
 }
 
 void OutputController::handleLeftRelease(uint32_t durationMs) const noexcept {
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{BLINK_CMD_LEFT_RELEASE, durationMs, nextBlinkerSeq()});
+    enqueueBlinkerCmd(BLINK_CMD_LEFT_RELEASE, durationMs);
 }
 
 void OutputController::handleRightRelease(uint32_t durationMs) const noexcept {
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{BLINK_CMD_RIGHT_RELEASE, durationMs, nextBlinkerSeq()});
+    enqueueBlinkerCmd(BLINK_CMD_RIGHT_RELEASE, durationMs);
 }
 
 void OutputController::setBlinkersOff() const noexcept {
-    writeMailbox(s_blinkerCmdMailbox, BlinkerCommand{BLINK_CMD_OFF, 0, nextBlinkerSeq()});
+    if (s_blinkerCmdMailbox != nullptr) {
+        xQueueReset(s_blinkerCmdMailbox);
+        enqueueBlinkerCmd(BLINK_CMD_OFF);
+    }
 }
 
 void OutputController::setHazardsOn() const noexcept {
@@ -582,6 +621,14 @@ void OutputController::setIgnition(bool ignitionOn) const noexcept {
     writeMailbox(s_ignitionCmdMailbox, ignitionOn);
 }
 
+void OutputController::setRelay7(bool active) const noexcept {
+    writeMailbox(s_relay7CmdMailbox, active);
+}
+
+void OutputController::setRelay8(bool active) const noexcept {
+    writeMailbox(s_relay8CmdMailbox, active);
+}
+
 void OutputController::triggerCalibrationFlash() const noexcept {
     writeMailbox(s_calFlashMailbox, true);
     const uint32_t totalMs = kCalFlashPeriodMs * kCalFlashCount * 2;
@@ -599,11 +646,13 @@ void OutputController::allOff() const noexcept {
     setBrakeActive(false);
     setHorn(false);
     setIgnition(false);
+    setRelay7(false);
+    setRelay8(false);
 
     // 2. Immediately zero resolved output state mailboxes so applyCornerLights()
     //    never re-energizes a lamp before the worker tasks wake up
     writeMailbox(s_blinkerOutMailbox, BlinkerOutState{false, false, false});
-    writeMailbox(s_hazardOutMailbox, HazardOutState{false, false});
+    writeMailbox(s_hazardOutMailbox, HazardOutState{false, false, 0});
     writeMailbox(s_brakeOutMailbox, BrakeOutState{false, false});
     writeMailbox(s_calFlashMailbox, false);
 
@@ -632,6 +681,8 @@ OutputDiagState OutputController::getDiagState() const noexcept {
     st.rearRight      = (gpio_get_level(static_cast<gpio_num_t>(OutRearRight.value)) == activeLevel);
     st.running        = (gpio_get_level(static_cast<gpio_num_t>(OutRunning.value)) == activeLevel);
     st.horn           = (gpio_get_level(static_cast<gpio_num_t>(OutHorn.value)) == activeLevel);
+    st.relay7         = (gpio_get_level(static_cast<gpio_num_t>(OutRelay7.value)) == activeLevel);
+    st.relay8         = (gpio_get_level(static_cast<gpio_num_t>(OutRelay8.value)) == activeLevel);
     st.brakeRequested = brake.requested;
     st.hazardActive   = haz.active;
     return st;
@@ -644,5 +695,6 @@ OutputStackStats OutputController::stackWordsRemaining() const noexcept {
     st.brakeWords    = (s_brakeTaskHandle != nullptr)    ? uxTaskGetStackHighWaterMark(s_brakeTaskHandle)    : 0;
     st.hornWords     = (s_hornTaskHandle != nullptr)     ? uxTaskGetStackHighWaterMark(s_hornTaskHandle)     : 0;
     st.ignitionWords = (s_ignitionTaskHandle != nullptr) ? uxTaskGetStackHighWaterMark(s_ignitionTaskHandle) : 0;
+    st.auxRelayWords = (s_auxRelayTaskHandle != nullptr) ? uxTaskGetStackHighWaterMark(s_auxRelayTaskHandle) : 0;
     return st;
 }

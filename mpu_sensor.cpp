@@ -311,23 +311,28 @@ namespace {
                 }
 
                 if (now - s_brakeReleaseStart >= mpuBrakeReleaseMs) {
-                    if (!physicalBrake) {
-                        writeMailbox(s_brakeStateMailbox, false);
-                        s_brakeCandidate           = false;
-                        s_brakeReleaseCandidate    = false;
-                        s_emergencyCandidate       = false;
-                        s_emergencyTriggeredInStop = false;
+                  s_emergencyTriggeredInStop = false;
 
-                        if (s_lastMpuBrakeCmd != CMD_AUTO_BRAKE_OFF) {
-                            s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
-                            sendMpuEvent(CMD_AUTO_BRAKE_OFF);
-                            sysLog.info(TAG, "Auto-brake OFF (%.2f m/s^2)", vehicleAccelY);
-                        }
-                    } else {
-                        // Hold release until physical pedal is also released
-                        s_brakeReleaseCandidate = false;
-                    }
-                }
+                  if (!physicalBrake) {
+                      writeMailbox(s_brakeStateMailbox, false);
+                      s_brakeCandidate        = false;
+                      s_brakeReleaseCandidate = false;
+                      s_emergencyCandidate    = false;
+
+                      if (s_lastMpuBrakeCmd != CMD_AUTO_BRAKE_OFF) {
+                          s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
+                          sendMpuEvent(CMD_AUTO_BRAKE_OFF);
+                          sysLog.info(TAG, "Auto-brake OFF (%.2f m/s^2)", vehicleAccelY);
+                      }
+                  } else {
+                      s_brakeReleaseCandidate = false;
+                      if (s_lastMpuBrakeCmd == CMD_EMERGENCY_BRAKE) {
+                          s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
+                          sendMpuEvent(CMD_AUTO_BRAKE_OFF);
+                          sysLog.info(TAG, "Emergency strobe re-armed (%.2f m/s^2)", vehicleAccelY);
+                      }
+                  }
+              }
             } else {
                 s_brakeReleaseCandidate = false;
             }

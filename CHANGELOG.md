@@ -1,8 +1,43 @@
 # Changelog
 
-# Changelog
-
 All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are documented in this file.
+
+## - 2026-12-04
+
+### Added
+- **External ESP32 UART2 Communication (`uart.hpp`, `uart.cpp`):**
+  - Bidirectional `Serial2` link on `GPIO 15` (RX, internal pull-up) and `GPIO 23` (TX) at `115200` baud.
+  - Checksum-validated ASCII packet protocol (`$<CMD_ID>,<DURATION_MS>*<XOR_HEX>\n`) feeding directly into `InputController`'s FreeRTOS event queue.
+  - Configurable via `useExtUart` (`Use External Communication` toggle in Web Portal & NVS).
+  - Light-Sleep LOW-level wakeup support on `GPIO 15` when `useExtUart` is enabled.
+- **Web Portal Usability & Diagnostics (`web_portal.cpp`, `storage.hpp`, `storage.cpp`):**
+  - Per-setting inline revert-to-default (`↺`) buttons on all 40 configuration options backed by boot-time `FactoryDefaults` snapshots from `config.cpp`.
+  - Live 1-second session countdown header across **Settings**, **Diagnostics**, **Live Logs**, and **About & Pinout**.
+  - Automatic inactivity timer reset on user navigation, saves, calibrations, and log buffer clears.
+  - Support for `portalTimeoutMs = 0` (`Never (Always On)`).
+  - Added Core 0 `uart2_task` stack headroom monitoring (`stkUart`) to Live System Diagnostics.
+
+### Changed
+- **Human-Readable Web Portal Units (`web_portal.cpp`):**
+  - Converted all millisecond timing fields on the Settings page to **seconds** (`sec`) with decimal input support (e.g., `0.4` or `.4`).
+  - Converted all flash rate inputs from half-period to **full-period** (ON + OFF cycle in seconds).
+  - Updated label `Ignition Config Window` to `Ignition Calibration Window (sec)` and renamed `CMD_CONFIG` / `configIgnWindowMs` to `CMD_CALIBRATE` / `calIgnWindowMs`.
+- **Phase-Locked Hazard Brake Duty Cycle (`outputs.cpp`, `config.cpp`, `storage.cpp`):**
+  - Synchronized rear brake duty-cycle modulation directly to `runHazardTask`'s live `phaseStartMs` and `flashOn` state to eliminate phase drift and relay chatter.
+  - Clamped `hazardBrakeDutyPercent` to `15%–85%` (default `85%`).
+- **Button State Machine & Blinker Queue (`inputs.cpp`, `outputs.cpp`, `dispatcher.cpp`):**
+  - Hazards now engage upon button release rather than combo-window timeout.
+  - Holding **Hazard** acts as a modifier for **Hazard + Horn** (`CMD_WEB`, allowed even with Ignition OFF) and **Hazard + Left + Right** (`CMD_CALIBRATE`).
+  - Upgraded `s_blinkerCmdMailbox` from a 1-item overwrite mailbox to a 4-item FIFO queue so quick taps (`<= comboWindowMs`) never lose release duration events.
+  - `CMD_LEFT` and `CMD_RIGHT` now explicitly call `outputs.setHazardsOff()` so `HAZARD_SWITCH_TO_TURN` cleanly overrides active Hazards.
+  - `CMD_AUTO_BRAKE_OFF` now clears emergency strobe escalation even while the physical brake pedal remains held, allowing emergency braking to re-arm on subsequent panic stops.
+
+### Fixed
+- **Light-Sleep & Supervisor Stability (`supervisor.cpp`, `inputs.cpp`):**
+  - Ensured `SystemSupervisor` remains in **Profile 1 (Active)** whenever `useIgnition == false` and `useLightSleep == false`.
+  - Added `readWokenButtonMask()` so ultra-brief button taps that wake the ESP32 from Light Sleep still execute their intended command.
+  - Fixed ESP-IDF 5.x / Arduino Core 3.x boot `task_wdt` warning by calling `esp_task_wdt_reconfigure()` prior to `esp_task_wdt_init()`.
+  - Fixed immediate output cutoff (`outputs.allOff()`) before sending the reboot HTTP response.
 
 ## - 2026-12-03
 

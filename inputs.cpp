@@ -29,9 +29,10 @@ namespace {
     QueueHandle_t     s_queue          = nullptr; // FreeRTOS event queue holding pending ButtonEvent items
     QueueHandle_t     s_signalMailbox  = nullptr; // 1-item mailbox storing current SignalState
     QueueHandle_t     s_brakeMailbox   = nullptr; // 1-item mailbox storing physical brake switch state (bool)
-    SemaphoreHandle_t s_sleepMutex     = nullptr; // Mutex protecting task/ISR state during Light Sleep transition
-    TaskHandle_t      s_taskHandle     = nullptr; // Handle to the background button polling task
-    bool              s_inLightSleep   = false;   // True while ESP32 is preparing for or inside Light Sleep
+    SemaphoreHandle_t s_sleepMutex       = nullptr; // Mutex protecting task/ISR state during Light Sleep transition
+    TaskHandle_t      s_taskHandle       = nullptr; // Handle to the background button polling task
+    bool              s_inLightSleep     = false;   // True while ESP32 is preparing for or inside Light Sleep
+    uint8_t           s_wokenPendingMask = 0;       // Bitmask of pin(s) that woke ESP32 from Light Sleep
 
     // ========================================================================
     // 2. Thread-Safe Mailbox & Hardware Helpers
@@ -178,17 +179,45 @@ namespace {
             // Sleep indefinitely (0% CPU usage) until woken by onButtonIsr()
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
+            uint8_t wokenMask = 0;
             if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                 if (s_inLightSleep) {
                     xSemaphoreGive(s_sleepMutex);
                     continue;
                 }
+                wokenMask          = s_wokenPendingMask;
+                s_wokenPendingMask = 0;
                 xSemaphoreGive(s_sleepMutex);
             }
 
             uint8_t current = readButtonsMask();
 
-            // Glitch filter: if the pin already returned to idle, ignore noise spike
+            // Super-fast tap wakeup: pin triggered Light Sleep wakeup, then released before task ran
+            if (current == 0 && wokenMask != 0) {
+                State dummyState = STATE_IDLE;
+                const uint8_t allowedWoken = (!useIgnition || ((wokenMask & kMaskIgnition) != 0))
+                    ? (wokenMask & kMomentaryMask)
+                    : (wokenMask & kMaskHazard);
+
+                if (allowedWoken == kMaskLeft) {
+                    handleDirectionalPress(true, true, 50, dummyState);
+                } else if (allowedWoken == kMaskRight) {
+                    handleDirectionalPress(false, true, 50, dummyState);
+                } else if (allowedWoken == kMaskHazard) {
+                    if (getActiveSignal() == SIG_HAZARD) {
+                        setActiveSignal(SIG_OFF);
+                        sendEvent(CMD_OFF);
+                    } else {
+                        setActiveSignal(SIG_HAZARD);
+                        sendEvent(CMD_HAZARD_ON);
+                    }
+                } else if (allowedWoken == kMaskHorn) {
+                    sendEvent(CMD_HORN_ON);
+                    sendEvent(CMD_HORN_OFF);
+                }
+            }
+
+            // Glitch filter: if the pin already returned to idle and wasn't a Light Sleep wakeup
             if (current == 0 && prevStateSwitch == 0) {
                 if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     if (!s_inLightSleep) {
@@ -198,6 +227,7 @@ namespace {
                 }
                 continue;
             }
+
 
             State state = STATE_IDLE;
             uint8_t trackedMomentary = 0;
@@ -226,12 +256,12 @@ namespace {
                         ignitionOnTick = now;
                         sendEvent(CMD_IGNITION_ON);
 
-                        // Fire CMD_CONFIG immediately if Left+Right+Hazard are already held at turn-on
-                        if (useIgnition && ((current & kMomentaryMask) == kComboConfig)) {
-                            sendEvent(CMD_CONFIG);
-                            trackedMomentary = kComboConfig;
-                            state = STATE_COMBO_LOCKED;
-                        }
+                      // Fire CMD_CALIBRATE immediately if Left+Right+Hazard are already held at turn-on
+                      if (useIgnition && ((current & kMomentaryMask) == kComboCalibrate)) {
+                          sendEvent(CMD_CALIBRATE);
+                          trackedMomentary = kComboCalibrate;
+                          state = STATE_COMBO_LOCKED;
+                      }
                     } else {
                         sendEvent(CMD_IGNITION_OFF);
                         // Cancel active Left/Right blinker when Ignition turns OFF (keep Hazards)
@@ -253,8 +283,10 @@ namespace {
                 // Part B: Momentary Buttons & Combos State Machine
                 // ------------------------------------------------------------
                 const uint8_t rawMomentary  = current & kMomentaryMask;
-                // When useIgnition is true and Ignition is OFF, allow ONLY the Hazard button
-                const uint8_t allowedMask   = (!useIgnition || isIgnitionOn) ? kMomentaryMask : kMaskHazard;
+                // When useIgnition is true and Ignition is OFF, allow Hazard (plus Horn ONLY when paired with Hazard for CMD_WEB)
+                const uint8_t allowedMask   = (!useIgnition || isIgnitionOn)
+                                                  ? kMomentaryMask
+                                                  : ((rawMomentary & kMaskHazard) ? (kMaskHazard | kMaskHorn) : kMaskHazard);
                 const uint8_t currMomentary = current & allowedMask;
 
                 switch (state) {
@@ -262,8 +294,8 @@ namespace {
                     // STATE 1: Waiting for initial momentary button press
                     // --------------------------------------------------------
                     case STATE_IDLE:
-                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~kMaskHazard) != 0) {
-                            // Block Horn+Hazard (CMD_WEB) and other buttons while Ignition is OFF
+                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~allowedMask) != 0) {
+                            // Block Left/Right/solo-Horn while Ignition is OFF
                             state = STATE_COMBO_LOCKED;
                         } else if (currMomentary != 0) {
                             trackedMomentary = currMomentary;
@@ -271,38 +303,37 @@ namespace {
                             state            = STATE_DEBOUNCE_COMBO;
                         }
                         break;
-
                     // --------------------------------------------------------
                     // STATE 2: Wait up to comboWindowMs to detect multi-button combos
                     // --------------------------------------------------------
                     case STATE_DEBOUNCE_COMBO: {
-                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~kMaskHazard) != 0) {
+                        if (useIgnition && !isIgnitionOn && (rawMomentary & ~allowedMask) != 0) {
                             state = STATE_COMBO_LOCKED;
                             break;
                         }
                         trackedMomentary |= currMomentary;
 
-                        // Extend combo window to configIgnWindowMs right after Ignition ON
+                        // Extend combo window to calIgnWindowMs right after Ignition ON
                         // if held buttons are part of Left + Right + Hazard
-                        const bool inIgnConfigGrace = useIgnition && isIgnitionOn &&
-                            (pdTICKS_TO_MS(now - ignitionOnTick) <= configIgnWindowMs) &&
-                            ((trackedMomentary & ~kComboConfig) == 0);
+                        const bool inIgnCalGrace = useIgnition && isIgnitionOn &&
+                            (pdTICKS_TO_MS(now - ignitionOnTick) <= calIgnWindowMs) &&
+                            ((trackedMomentary & ~kComboCalibrate) == 0);
 
                         const uint32_t effectiveComboWindowMs =
-                            (inIgnConfigGrace && configIgnWindowMs > comboWindowMs)
-                                ? configIgnWindowMs
+                            (inIgnCalGrace && calIgnWindowMs > comboWindowMs)
+                                ? calIgnWindowMs
                                 : comboWindowMs;
 
-                        if (trackedMomentary == kComboConfig) {
-                            // When useIgnition is true, CMD_CONFIG is only permitted at Ignition turn-on
-                            const bool allowConfig = !useIgnition ||
-                                (isIgnitionOn && (pdTICKS_TO_MS(now - ignitionOnTick) <= configIgnWindowMs));
+                        if (trackedMomentary == kComboCalibrate) {
+                            // When useIgnition is true, CMD_CALIBRATE is only permitted at Ignition turn-on
+                            const bool allowCalibrate = !useIgnition ||
+                                (isIgnitionOn && (pdTICKS_TO_MS(now - ignitionOnTick) <= calIgnWindowMs));
 
-                            if (allowConfig) {
-                                sendEvent(CMD_CONFIG);
+                            if (allowCalibrate) {
+                                sendEvent(CMD_CALIBRATE);
                             }
                             state = STATE_COMBO_LOCKED;
-                        } 
+                        }
                         else if (trackedMomentary == kComboEnableWeb) {
                             sendEvent(CMD_WEB);
                             state = STATE_COMBO_LOCKED;
@@ -339,14 +370,9 @@ namespace {
                             } else if (trackedMomentary == kMaskRight) {
                                 handleDirectionalPress(false, false, 0, state);
                             } else if (trackedMomentary == kMaskHazard) {
-                                if (getActiveSignal() == SIG_HAZARD) {
-                                    setActiveSignal(SIG_OFF);
-                                    sendEvent(CMD_OFF);
-                                } else {
-                                    setActiveSignal(SIG_HAZARD);
-                                    sendEvent(CMD_HAZARD_ON);
-                                }
-                                state = STATE_COMBO_LOCKED;
+                                // Hold Hazard as modifier: wait until Horn is pressed (CMD_WEB)
+                                // or Hazard is released (toggles Hazards)
+                                state = STATE_SINGLE_ACTIVE;
                             } else if (trackedMomentary == kMaskHorn) {
                                 sendEvent(CMD_HORN_ON);
                                 state = STATE_SINGLE_ACTIVE;
@@ -357,11 +383,38 @@ namespace {
                         }
                         break;
                     }
+
                     // --------------------------------------------------------
-                    // STATE 3: Single button held; wait for release to send time/off
+                    // STATE 3: Single button held; wait for release (or Hazard+Horn combo)
                     // --------------------------------------------------------
                     case STATE_SINGLE_ACTIVE:
-                        if ((currMomentary & trackedMomentary) == 0) {
+                        if (trackedMomentary == kMaskHazard) {
+                            // While Hazard is held down, pressing Horn fires CMD_WEB immediately
+                            if ((currMomentary & kMaskHorn) != 0) {
+                                sendEvent(CMD_WEB);
+                                state = STATE_COMBO_LOCKED;
+                            }
+                            // While Hazard is held down, pressing Left + Right fires CMD_CALIBRATE
+                            else if ((currMomentary & (kMaskLeft | kMaskRight)) == (kMaskLeft | kMaskRight)) {
+                                const bool allowCalibrate = !useIgnition ||
+                                    (isIgnitionOn && (pdTICKS_TO_MS(now - ignitionOnTick) <= calIgnWindowMs));
+                                if (allowCalibrate) {
+                                    sendEvent(CMD_CALIBRATE);
+                                }
+                                state = STATE_COMBO_LOCKED;
+                            }
+                            // Hazard released without Horn: toggle Hazards ON/OFF
+                            else if ((currMomentary & kMaskHazard) == 0) {
+                                if (getActiveSignal() == SIG_HAZARD) {
+                                    setActiveSignal(SIG_OFF);
+                                    sendEvent(CMD_OFF);
+                                } else {
+                                    setActiveSignal(SIG_HAZARD);
+                                    sendEvent(CMD_HAZARD_ON);
+                                }
+                                state = (currMomentary == 0) ? STATE_IDLE : STATE_COMBO_LOCKED;
+                            }
+                        } else if ((currMomentary & trackedMomentary) == 0) {
                             const uint32_t duration = pdTICKS_TO_MS(now - pressStartTick);
 
                             if (trackedMomentary == kMaskLeft) {
@@ -507,7 +560,11 @@ bool InputController::prepareForSleep() const noexcept {
         return false;
     }
 
-    if ((readButtonsMask() & (kMaskIgnition | kMaskHazard)) != 0) {
+    const uint8_t wakeMask = useIgnition
+        ? (kMaskIgnition | kMaskHazard)
+        : (kMomentaryMask | kMaskBrake);
+
+    if ((readButtonsMask() & wakeMask) != 0) {
         xSemaphoreGive(s_sleepMutex);
         return false;
     }
@@ -518,11 +575,13 @@ bool InputController::prepareForSleep() const noexcept {
     return true;
 }
 
-void InputController::resumeFromSleep() const noexcept {
+
+void InputController::resumeFromSleep(uint8_t wokenMask) const noexcept {
     if (s_sleepMutex != nullptr && xSemaphoreTake(s_sleepMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        s_inLightSleep = false;
+        s_inLightSleep     = false;
+        s_wokenPendingMask = wokenMask;
         setInterruptsEnabled(true);
-        if (readButtonsMask() != 0 && s_taskHandle != nullptr) {
+        if ((readButtonsMask() != 0 || wokenMask != 0) && s_taskHandle != nullptr) {
             xTaskNotifyGive(s_taskHandle);
         }
         xSemaphoreGive(s_sleepMutex);

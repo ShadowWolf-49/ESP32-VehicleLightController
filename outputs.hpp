@@ -13,6 +13,8 @@ struct OutputDiagState {
     bool rearRight      = false;
     bool running        = false;
     bool horn           = false;
+    bool relay7         = false;
+    bool relay8         = false;
     bool brakeRequested = false;
     bool hazardActive   = false;
 };
@@ -26,6 +28,7 @@ struct OutputStackStats {
     UBaseType_t brakeWords    = 0;
     UBaseType_t hornWords     = 0;
     UBaseType_t ignitionWords = 0;
+    UBaseType_t auxRelayWords = 0;
 };
 
 struct OutputController {
@@ -56,6 +59,10 @@ struct OutputController {
 
     // Ignition Task Commands (Controls OutRunning relay only)
     void setIgnition(bool ignitionOn) const noexcept;
+
+    // Auxiliary Relay 7 & 8 Commands (Controls OutRelay7 / OutRelay8)
+    void setRelay7(bool active) const noexcept;
+    void setRelay8(bool active) const noexcept;
 
     // Visual Calibration Confirmation (3x all-corner flash on CMD_CALIBRATED)
     void triggerCalibrationFlash() const noexcept;

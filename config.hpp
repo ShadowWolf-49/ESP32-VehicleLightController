@@ -17,7 +17,7 @@ enum EventType : uint8_t {
     CMD_OFF,             // Quick-off command: turns off active Left, Right, or Hazard
     CMD_HORN_ON,         // Horn pressed
     CMD_HORN_OFF,        // Horn released
-    CMD_CONFIG,          // Configuration combo triggered (Left + Right + Hazard)
+    CMD_CALIBRATE,       // Calibration combo triggered (Left + Right + Hazard)
     CMD_WEB,             // Web portal combo triggered (Horn + Hazard)
     CMD_BRAKE_ON,        // Physical brake switch engaged
     CMD_BRAKE_OFF,       // Physical brake switch released
@@ -26,7 +26,13 @@ enum EventType : uint8_t {
     CMD_EMERGENCY_BRAKE, // Severe deceleration triggered by MPU6050
     CMD_CALIBRATED,      // MPU6050 calibration succeeded (flash corners 3x)
     CMD_IGNITION_ON,     // Ignition switched ON
-    CMD_IGNITION_OFF     // Ignition switched OFF
+    CMD_IGNITION_OFF,    // Ignition switched OFF
+    CMD_SLEEP_ENTER,     // Main ESP32 is entering Light Sleep (sent over UART2)
+    CMD_WAKE_UP,         // Main ESP32 has woken from Light Sleep (sent over UART2)
+    CMD_RELAY7_ON,       // Auxiliary Relay 7 (GPIO 12) ON
+    CMD_RELAY7_OFF,      // Auxiliary Relay 7 (GPIO 12) OFF
+    CMD_RELAY8_ON,       // Auxiliary Relay 8 (GPIO 13) ON
+    CMD_RELAY8_OFF       // Auxiliary Relay 8 (GPIO 13) OFF
 };
 
 struct ButtonEvent {
@@ -69,9 +75,18 @@ enum LogTarget : uint8_t {
     LOG_TO_BOTH   = 2  // Print to Serial AND store in the 30-event buffer
 };
 
+// USB / UART0 Serial Monitor & RAM Circular Log Buffer Constants:
+// Configures baud rate, maximum stored log entries, and max formatted line length.
 constexpr uint32_t kSerialBaudRate    = 115200; // Serial monitor baud rate
 constexpr size_t   kLogBufferCapacity = 30;     // Max recent log lines retained in RAM
 constexpr size_t   kLogLineMaxLength  = 128;    // Max character length per formatted log line
+
+// External ESP32-to-ESP32 UART2 Pin Assignments (Serial2):
+// RX uses G34 (GPIO 34, input-only with Light Sleep LOW-level wake support; add 10k pull-up to 3V3)
+// TX uses G23 - LED (GPIO 23, clean output with no boot-strapping conflicts)
+constexpr uint32_t kExtUartBaudRate   = 115200; // External ESP32-to-ESP32 UART2 baud rate
+constexpr uint8_t  kExtUartRxPin      = 15;     // G34: Input-only UART2 RX pin
+constexpr uint8_t  kExtUartTxPin      = 23;     // G23 - LED: Clean UART2 TX output pin
 // ============================================================================
 // 5. Hardware Button Count & Global Button Instances (Defined in config.cpp)
 // ============================================================================
@@ -113,7 +128,7 @@ constexpr uint8_t kMomentaryMask   = kMaskLeft | kMaskRight | kMaskHazard | kMas
 constexpr uint8_t kStateSwitchMask = kMaskBrake | kMaskIgnition;
 
 // Multi-button combinations
-constexpr uint8_t kComboConfig     = kMaskLeft | kMaskRight | kMaskHazard; // Enter config mode
+constexpr uint8_t kComboCalibrate  = kMaskLeft | kMaskRight | kMaskHazard; // Trigger MPU6050 calibration
 constexpr uint8_t kComboEnableWeb  = kMaskHorn | kMaskHazard;              // Enable Wi-Fi/Web portal
 
 // ============================================================================
@@ -131,7 +146,7 @@ struct OutputPin {
     operator uint8_t() const { return value; }
 };
 
-constexpr size_t NUM_OUTPUTS = 6;
+constexpr size_t NUM_OUTPUTS = 8;
 
 extern OutputPin OutFrontLeft;   // Front-left turn signal lamp
 extern OutputPin OutFrontRight;  // Front-right turn signal lamp
@@ -139,6 +154,8 @@ extern OutputPin OutRearLeft;    // Rear-left combined turn / brake lamp
 extern OutputPin OutRearRight;   // Rear-right combined turn / brake lamp
 extern OutputPin OutRunning;     // Running light relay output (controlled solely by Ignition)
 extern OutputPin OutHorn;        // Horn relay output (controlled solely by Horn)
+extern OutputPin OutRelay7;      // Auxiliary Relay 7 output (GPIO 12)
+extern OutputPin OutRelay8;      // Auxiliary Relay 8 output (GPIO 13)
 
 extern OutputPin* outputPins[NUM_OUTPUTS];
 
@@ -202,6 +219,10 @@ constexpr uint32_t    kIgnitionTaskStack    = 2048; // Stack size (bytes) for ru
 constexpr UBaseType_t kIgnitionTaskPriority = 5;    // Normal priority for running light relay
 constexpr BaseType_t  kIgnitionTaskCore     = 0;    // Pinned to Core 0
 
+constexpr uint32_t    kAuxRelayTaskStack    = 2048; // Stack size (bytes) for Relay 7 & 8 task
+constexpr UBaseType_t kAuxRelayTaskPriority = 5;    // Normal priority for auxiliary relays
+constexpr BaseType_t  kAuxRelayTaskCore     = 0;    // Pinned to Core 0
+
 // Wi-Fi AP & Web Configuration Portal Task (web_portal.cpp)
 constexpr uint32_t    kWebTaskStack      = 6144; // Stack size (bytes) for HTTP server & JSON serialization
 constexpr UBaseType_t kWebTaskPriority   = 3;    // Low priority above Logger (2) so Wi-Fi never preempts lighting
@@ -239,7 +260,7 @@ extern bool useLogging;
 // Ignition Lockout Behavior:
 // false = All buttons, brake, and combos work regardless of Ignition state
 // true  = When Ignition is OFF, only Hazard works (Brake, Left, Right, Horn, and
-//         combos are blocked); CMD_CONFIG only triggers if Left+Right+Hazard are
+//         combos are blocked); CMD_CALIBRATE only triggers if Left+Right+Hazard are
 //         held when Ignition turns ON
 extern bool useIgnition;
 
@@ -259,10 +280,18 @@ extern bool useMPUBrake;
 extern bool useMPUTurnSignal;
 
 // ESP32 Automatic Light-Sleep Standby Toggle:
-// false = Controller stays fully awake when parked (Ignition & Hazards OFF)
-// true  = Enters ultra-low-power Light Sleep after sleepDelayMs when Ignition, Hazards,
-//         and Web Portal are all OFF (wakes immediately on Ignition or Hazard)
+// false = Controller stays fully awake when parked/idle
+// true  = Enters ultra-low-power Light Sleep after sleepDelayMs when idle:
+//         - With useIgnition == true: sleeps when Ignition, Hazards & timed Portal are OFF
+//           (wakes on Ignition or Hazard)
+//         - With useIgnition == false: sleeps when all buttons, lights & timed Portal are OFF
+//           (wakes on Left, Right, Hazard, Horn, or Brake)
 extern bool useLightSleep;
+
+// External ESP32-to-ESP32 UART2 (Serial2) Communication Toggle:
+// false = Disables Serial2 initialization, UART2 task, and GPIO 34 Light Sleep wakeup
+// true  = Enables UART2 communication on GPIO 34 (RX) / GPIO 23 (TX)
+extern bool useExtUart;
 
 // ============================================================================
 // 13. Runtime Configurable Behavior (Defined in config.cpp)
@@ -279,10 +308,10 @@ extern HazardOffStyle hazardOffStyle;
 // switches or wearing gloves; decrease for snappier single-button response.
 extern uint32_t comboWindowMs;
 
-// Ignition-On Configuration Combo Grace Window (milliseconds):
-// When useIgnition is true, CMD_CONFIG (Left+Right+Hazard) is only allowed if
+// Ignition-On Calibration Combo Grace Window (milliseconds):
+// When useIgnition is true, CMD_CALIBRATE (Left+Right+Hazard) is only allowed if
 // all three buttons are held when Ignition turns ON or pressed within this window.
-extern uint32_t configIgnWindowMs;
+extern uint32_t calIgnWindowMs;
 
 // Minimum Severity Level to Record:
 // LOG_LEVEL_ERROR (0), LOG_LEVEL_WARN (1), LOG_LEVEL_INFO (2), LOG_LEVEL_DEBUG (3)
@@ -380,7 +409,8 @@ extern uint32_t sleepDelayMs;
 
 // Wi-Fi Configuration Portal Access Point Credentials, Auto-Launch & Timeout:
 // Broadcast SSID, WPA2 password (minimum 8 characters), Ignition-ON auto-launch toggle,
-// and inactivity auto-shutdown duration (milliseconds, minimum 180,000 ms / 180 sec).
+// and inactivity auto-shutdown duration (milliseconds; 0 = never auto-close on timeout,
+// otherwise minimum 180,000 ms / 180 sec).
 extern String   AP_SSID;
 extern String   AP_PASS;
 extern bool     autoLaunchWebOnIgn;

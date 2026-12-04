@@ -52,9 +52,9 @@ struct InputController {
 
     /**
      * @brief Re-enables button edge interrupts after Light Sleep and wakes the polling
-     *        task immediately if Ignition or Hazard is active.
+     *        task immediately if any button is currently active or triggered wakeup.
      */
-    void resumeFromSleep() const noexcept;
+    void resumeFromSleep(uint8_t wokenMask = 0) const noexcept;
 
     /**
     * @brief Returns minimum free stack words remaining for the input polling task.
