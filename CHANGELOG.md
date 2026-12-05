@@ -31,6 +31,7 @@ All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are doc
   - Increased `/diag-data` static JSON response buffer from `1536` to `2048` bytes.
 
 ## - 2026-12-04
+Upgraded from V1.0.0 to V1.1.0.
 
 *Upgraded from **V1.0.0** to **V1.1.0**.*
 
