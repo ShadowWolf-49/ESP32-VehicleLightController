@@ -4,7 +4,6 @@
 #include "freertos/FreeRTOS.h"
 #include "config.hpp"
 #include "dispatcher.hpp"
-#include "supervisor.hpp"
 
 // ============================================================================
 // Captive-Portal Wi-Fi AP & Web Configuration / Diagnostics Server
@@ -27,6 +26,11 @@ struct WebPortalController {
      * @brief Returns true while the Wi-Fi portal task is active.
      */
     bool isRunning() const noexcept;
+
+    /**
+     * @brief Returns minimum free stack words remaining for the web portal task.
+     */
+    UBaseType_t stackWordsRemaining() const noexcept;
 };
 
 // Global web portal controller instance (Defined in web_portal.cpp)

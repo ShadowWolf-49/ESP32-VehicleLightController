@@ -5,6 +5,7 @@
 #include "outputs.hpp"
 #include "mpu_sensor.hpp"
 #include <Preferences.h>
+#include "freertos/semphr.h"
 
 namespace {
     constexpr const char* TAG             = "STORAGE";
@@ -12,7 +13,23 @@ namespace {
     constexpr uint32_t    kMinPortalMs    = 180000; // Minimum allowed portal timeout (180 sec, 0 = never)
     constexpr uint32_t    kMinSleepDlyMs  = 500;    // Minimum allowed Light Sleep idle delay (0.5 sec)
 
-    FactoryDefaults s_defaults;
+    FactoryDefaults   s_defaults;
+    SemaphoreHandle_t s_nvsMutex = nullptr;
+    portMUX_TYPE      s_initMux  = portMUX_INITIALIZER_UNLOCKED;
+
+    void ensureNvsMutex() {
+        if (s_nvsMutex != nullptr) return;
+        SemaphoreHandle_t created = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_initMux);
+        if (s_nvsMutex == nullptr) {
+            s_nvsMutex = created;
+            created    = nullptr;
+        }
+        portEXIT_CRITICAL(&s_initMux);
+        if (created != nullptr) {
+            vSemaphoreDelete(created);
+        }
+    }
 
     void captureFactoryDefaultsOnce() {
         if (s_defaults.captured) return;
@@ -83,13 +100,78 @@ namespace {
             hazardBrakeDutyPercent = 85;
         }
     }
+    void saveUnlocked() {
+        enforceBounds();
+
+        Preferences prefs;
+        prefs.begin(NVS_NAMESPACE, false);
+        prefs.putBool("init",       true);
+        prefs.putUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
+        prefs.putBool("useIgn",     useIgnition);
+        prefs.putULong("comboMs",   comboWindowMs);
+        prefs.putULong("cfgIgnMs",  calIgnWindowMs);
+        prefs.putBool("useLog",     useLogging);
+        prefs.putUChar("logLvl",    static_cast<uint8_t>(logLevel));
+        prefs.putUChar("logTgt",    static_cast<uint8_t>(logTarget));
+        prefs.putBool("useMpu",     useMPU);
+        prefs.putBool("mpuBrk",     useMPUBrake);
+        prefs.putBool("mpuTrn",     useMPUTurnSignal);
+        prefs.putFloat("vehYDir",   vehicleYDirection);
+        prefs.putUShort("calSamp",  mpuCalSamples);
+        prefs.putFloat("brkOnTh",   mpuBrakeOnThreshold);
+        prefs.putFloat("brkOffTh",  mpuBrakeOffThreshold);
+        prefs.putFloat("emgTh",     mpuEmergencyThreshold);
+        prefs.putULong("brkCnfMs",  mpuBrakeConfirmMs);
+        prefs.putULong("emgCnfMs",  mpuEmergencyConfirmMs);
+        prefs.putULong("brkRelMs",  mpuBrakeReleaseMs);
+        prefs.putFloat("yawDeg",    mpuYawCancelDeg);
+        prefs.putULong("trnRstMs",  mpuTurnResetMs);
+        prefs.putULong("blkRate",   blinkerRateMs);
+        prefs.putULong("hazRate",   hazardRateMs);
+        prefs.putULong("blkShPrs",  blinkerShortPressMaxMs);
+        prefs.putULong("blkMdPrs",  blinkerMedPressMaxMs);
+        prefs.putULong("blkShDur",  blinkerShortDurationMs);
+        prefs.putULong("blkMdDur",  blinkerMedDurationMs);
+        prefs.putULong("brkFlRt",   brakeFlashRateMs);
+        prefs.putULong("brkFlDur",  brakeFlashDurationMs);
+        prefs.putULong("emgFlRt",   emergencyFlashRateMs);
+        prefs.putULong("emgFlDur",  emergencyFlashDurationMs);
+        prefs.putUChar("hazDuty",   hazardBrakeDutyPercent);
+        prefs.putBool("useRun",     useRunningLights);
+        prefs.putBool("useBrk",     useBrakelights);
+        prefs.putString("apSsid",   AP_SSID);
+        prefs.putString("apPass",   AP_PASS);
+        prefs.putBool("webIgn",     autoLaunchWebOnIgn);
+        prefs.putULong("webTmo",    portalTimeoutMs);
+        prefs.putBool("useSlp",     useLightSleep);
+        prefs.putULong("slpDlyMs",  sleepDelayMs);
+        prefs.putBool("useExtUart", useExtUart);
+        prefs.end();
+    }
 
 } // namespace
+
 ConfigStorage storage;
+
+bool ConfigStorage::lockNvs(TickType_t ticksToWait) const noexcept {
+    ensureNvsMutex();
+    return (s_nvsMutex != nullptr) && (xSemaphoreTake(s_nvsMutex, ticksToWait) == pdTRUE);
+}
+
+void ConfigStorage::unlockNvs() const noexcept {
+    if (s_nvsMutex != nullptr) {
+        xSemaphoreGive(s_nvsMutex);
+    }
+}
 
 void ConfigStorage::begin() const {
     captureFactoryDefaultsOnce();
     enforceBounds();
+
+    if (!lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex during begin()");
+        return;
+    }
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
@@ -97,7 +179,8 @@ void ConfigStorage::begin() const {
 
     if (!initialized) {
         prefs.end();
-        save();
+        saveUnlocked();
+        unlockNvs();
         sysLog.info(TAG, "First boot: saved factory defaults to NVS");
         return;
     }
@@ -145,61 +228,29 @@ void ConfigStorage::begin() const {
 
     prefs.end();
     enforceBounds();
+    unlockNvs();
+
     sysLog.info(TAG, "Loaded saved configuration from NVS");
 }
 void ConfigStorage::save() const {
-    enforceBounds();
+    if (!lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex during save()");
+        return;
+    }
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putBool("init",       true);
-    prefs.putUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
-    prefs.putBool("useIgn",     useIgnition);
-    prefs.putULong("comboMs",   comboWindowMs);
-    prefs.putULong("cfgIgnMs",  calIgnWindowMs);
-    prefs.putBool("useLog",     useLogging);
-    prefs.putUChar("logLvl",    static_cast<uint8_t>(logLevel));
-    prefs.putUChar("logTgt",    static_cast<uint8_t>(logTarget));
-    prefs.putBool("useMpu",     useMPU);
-    prefs.putBool("mpuBrk",     useMPUBrake);
-    prefs.putBool("mpuTrn",     useMPUTurnSignal);
-    prefs.putFloat("vehYDir",   vehicleYDirection);
-    prefs.putUShort("calSamp",  mpuCalSamples);
-    prefs.putFloat("brkOnTh",   mpuBrakeOnThreshold);
-    prefs.putFloat("brkOffTh",  mpuBrakeOffThreshold);
-    prefs.putFloat("emgTh",     mpuEmergencyThreshold);
-    prefs.putULong("brkCnfMs",  mpuBrakeConfirmMs);
-    prefs.putULong("emgCnfMs",  mpuEmergencyConfirmMs);
-    prefs.putULong("brkRelMs",  mpuBrakeReleaseMs);
-    prefs.putFloat("yawDeg",    mpuYawCancelDeg);
-    prefs.putULong("trnRstMs",  mpuTurnResetMs);
-    prefs.putULong("blkRate",   blinkerRateMs);
-    prefs.putULong("hazRate",   hazardRateMs);
-    prefs.putULong("blkShPrs",  blinkerShortPressMaxMs);
-    prefs.putULong("blkMdPrs",  blinkerMedPressMaxMs);
-    prefs.putULong("blkShDur",  blinkerShortDurationMs);
-    prefs.putULong("blkMdDur",  blinkerMedDurationMs);
-    prefs.putULong("brkFlRt",   brakeFlashRateMs);
-    prefs.putULong("brkFlDur",  brakeFlashDurationMs);
-    prefs.putULong("emgFlRt",   emergencyFlashRateMs);
-    prefs.putULong("emgFlDur",  emergencyFlashDurationMs);
-    prefs.putUChar("hazDuty",   hazardBrakeDutyPercent);
-    prefs.putBool("useRun",     useRunningLights);
-    prefs.putBool("useBrk",     useBrakelights);
-    prefs.putString("apSsid",   AP_SSID);
-    prefs.putString("apPass",   AP_PASS);
-    prefs.putBool("webIgn",     autoLaunchWebOnIgn);
-    prefs.putULong("webTmo",    portalTimeoutMs);
-    prefs.putBool("useSlp",     useLightSleep);
-    prefs.putULong("slpDlyMs",  sleepDelayMs);
-    prefs.putBool("useExtUart", useExtUart);
-    prefs.end();
+    saveUnlocked();
+    unlockNvs();
 
     sysLog.info(TAG, "Saved configuration to NVS flash");
 }
 
 void ConfigStorage::resetDefaults() const {
     if (!s_defaults.captured) return;
+
+    if (!lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex during resetDefaults()");
+        return;
+    }
 
     hazardOffStyle           = s_defaults.hazardOffStyle;
     useIgnition              = s_defaults.useIgnition;
@@ -241,12 +292,18 @@ void ConfigStorage::resetDefaults() const {
     useLightSleep            = s_defaults.useLightSleep;
     sleepDelayMs             = s_defaults.sleepDelayMs;
     useExtUart               = s_defaults.useExtUart;
-    save();
+
+    saveUnlocked();
+    unlockNvs();
 
     const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
     outputs.setIgnition(useIgnition && ignPinOn);
 
     if (useIgnition && !ignPinOn) {
+        outputs.setBrakeActive(false);
+        outputs.setEmergencyBrake(false);
+        outputs.setRelay7(false);
+        outputs.setRelay8(false);
         if (!outputs.getDiagState().hazardActive) {
             inputs.notifySignalsOff();
             mpuSensor.setActiveTurnSignal(CMD_OFF);

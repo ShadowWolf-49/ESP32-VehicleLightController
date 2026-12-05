@@ -4,7 +4,6 @@
 #include "outputs.hpp"
 #include "mpu_sensor.hpp"
 #include "web_portal.hpp"
-#include "uart.hpp"
 #include "driver/gpio.h"
 #include "soc/gpio_struct.h"
 #include "esp_sleep.h"
@@ -219,11 +218,13 @@ namespace {
                 setTaskWdt(s_core0WdtTaskHandle,   core0WdtSubscribed, false);
                 setTaskWdt(s_supervisorTaskHandle, superWdtSubscribed, false);
 
-                // Notify companion ESP32 that Main Controller is entering Light Sleep, then flush TX
-                extUart.sendCommand(CMD_SLEEP_ENTER);
-                vTaskDelay(pdMS_TO_TICKS(15));
-                extUart.prepareForSleep();
-                vTaskDelay(pdMS_TO_TICKS(50));
+                // Notify dispatcher -> companion ESP32 before halting clocks in Light Sleep
+                if (QueueHandle_t q = inputs.queueHandle(); q != nullptr) {
+                    const ButtonEvent sleepEvt{CMD_SLEEP_ENTER, 0};
+                    xQueueSend(q, &sleepEvt, 0);
+                }
+                vTaskDelay(pdMS_TO_TICKS(5)); // Yields to higher-priority event_ctrl_task to flush UART2
+                
                 Serial.flush();
 
                 configureSleepWakePins(true);
@@ -247,9 +248,12 @@ namespace {
                 }
 
                 inputs.resumeFromSleep(wokenMask);
-                extUart.resumeFromSleep();
-                extUart.sendCommand(CMD_WAKE_UP);
-
+                if (QueueHandle_t q = inputs.queueHandle(); q != nullptr) {
+                    const ButtonEvent wakeEvt{CMD_WAKE_UP, 0};
+                    xQueueSend(q, &wakeEvt, 0);
+                }
+                vTaskDelay(pdMS_TO_TICKS(5)); // Yields to higher-priority event_ctrl_task to flush UART2
+                
                 if (restartPortalOnWake) {
                     webPortal.start();
                 }

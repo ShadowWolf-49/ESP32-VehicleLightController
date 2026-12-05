@@ -4,7 +4,6 @@
 #include "inputs.hpp"
 #include "outputs.hpp"
 #include "mpu_sensor.hpp"
-#include "uart.hpp"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -79,6 +78,23 @@ namespace {
                  "if(e)e.textContent=Math.floor(s/60)+'m '+(s%60)+'s';}},1000);})();</script>";
         }
         return h;
+
+        
+    }
+    String escapeHtml(const String& raw) {
+        String out;
+        out.reserve(raw.length() + 8);
+        for (size_t i = 0; i < raw.length(); ++i) {
+            switch (raw[i]) {
+                case '&':  out += F("&amp;");  break;
+                case '<':  out += F("&lt;");   break;
+                case '>':  out += F("&gt;");   break;
+                case '"':  out += F("&quot;"); break;
+                case '\'': out += F("&#39;");  break;
+                default:   out += raw[i];      break;
+            }
+        }
+        return out;
     }
 
     String buildNavBar(const char* activePage) {
@@ -172,20 +188,14 @@ namespace {
 
         html += F("<h3>System Memory &amp; FreeRTOS Stack Headroom</h3><div class='card'>");
         addRow("Free Heap Memory", "heap");
-        addRow("Core 1: Inputs Task Stack", "stkInput");
-        addRow("Core 1: MPU6050 Telemetry Stack", "stkMpu");
-        addRow("Core 1: Event Dispatcher Stack", "stkEvent");
-        addRow("Core 1: Power Supervisor Stack", "stkSuper");
-        addRow("Core 0: Blinkers Task Stack", "stkBlink");
-        addRow("Core 0: Hazards Task Stack", "stkHaz");
-        addRow("Core 0: Brakes Task Stack", "stkBrake");
-        addRow("Core 0: Horn Relay Task Stack", "stkHorn");
-        addRow("Core 0: Running Lights Stack", "stkIgn");
-        addRow("Core 0: Aux Relays Stack", "stkAux");
-        addRow("Core 0: Web Portal Task Stack", "stkPortal");
-        addRow("Core 0: Logger Worker Stack", "stkLog");
-        addRow("Core 0: External UART2 Stack", "stkUart");
-        addRow("Core 0: Watchdog Heartbeat Stack", "stkWdt0");
+
+        size_t stkIdx = 0;
+        for (const auto& s : events.allStackWordsRemaining()) {
+            const String label = "Core " + String(s.coreId) + ": " + String(s.name);
+            const String id    = "stk_" + String(stkIdx++);
+            addRow(label.c_str(), id.c_str());
+        }
+
         addRow("Brake Output Requested", "brakeReq");
         addRow("Hazard Mode Active", "hazActive");
         addRow("MPU Auto-Brake Engaged", "mpuBrake");
@@ -224,9 +234,7 @@ namespace {
                   "setLamp('bIgn',null,d.bIgn,'lamp-green');"
                   "setVal('remTime',d.remTime);setVal('uptime',d.uptime);"
                   "setVal('heap',d.heap,d.heapWarn);"
-                  "setStk('stkInput',d.stkInput);setStk('stkMpu',d.stkMpu);setStk('stkEvent',d.stkEvent);setStk('stkSuper',d.stkSuper);"
-                  "setStk('stkBlink',d.stkBlink);setStk('stkHaz',d.stkHaz);setStk('stkBrake',d.stkBrake);setStk('stkHorn',d.stkHorn);"
-                  "setStk('stkIgn',d.stkIgn);setStk('stkAux',d.stkAux);setStk('stkPortal',d.stkPortal);setStk('stkLog',d.stkLog);setStk('stkUart',d.stkUart);setStk('stkWdt0',d.stkWdt0);"
+                  "if(Array.isArray(d.stacks)){for(let i=0;i<d.stacks.length;i++){setStk('stk_'+i,d.stacks[i]);}}"
                   "setVal('brakeReq',d.brakeReq);setVal('hazActive',d.hazActive);setVal('mpuBrake',d.mpuBrake);"
                   "setVal('mpuOnline',d.mpuOnline,d.mpuOnlineWarn);setVal('mpuCal',d.mpuCal,!d.mpuCalOk);"
                   "setVal('pitch',d.pitch);setVal('grav',d.grav);setVal('biasA',d.biasA);setVal('biasG',d.biasG);"
@@ -236,6 +244,7 @@ namespace {
 
         return html;
     }
+
     String buildLogsHTML() {
         String html;
         html.reserve(4200);
@@ -331,10 +340,12 @@ namespace {
         };
 
         auto addText = [&](const char* label, const char* name, const String& val, const String& defVal, int minLen, int maxLen) {
-            const bool changed = (val != defVal);
+            const bool   changed   = (val != defVal);
+            const String escVal    = escapeHtml(val);
+            const String escDefVal = escapeHtml(defVal);
             html += "<div class='row'><label>" + String(label) + "</label><div class='ctrl'>"
-                    "<input type='text' name='" + String(name) + "' value='" + val + "' data-def='" + defVal + "' oninput='chkDef(this)' minlength='" + String(minLen) + "' maxlength='" + String(maxLen) + "' required>"
-                    "<button type='button' class='btn-rst" + String(changed ? "" : " hidden") + "' title='Revert to default (" + defVal + ")' onclick='rstField(this)'>&#8634;</button>"
+                    "<input type='text' name='" + String(name) + "' value='" + escVal + "' data-def='" + escDefVal + "' oninput='chkDef(this)' minlength='" + String(minLen) + "' maxlength='" + String(maxLen) + "' required>"
+                    "<button type='button' class='btn-rst" + String(changed ? "" : " hidden") + "' title='Revert to default (" + escDefVal + ")' onclick='rstField(this)'>&#8634;</button>"
                     "</div></div>";
         };
         html += F("<h3>Feature Toggles</h3>");
@@ -627,7 +638,7 @@ namespace {
     }
 
     void handleDiagnosticsJSON() {
-        static char json[1536];
+        static char json[2048];
         size_t pos = 0;
 
         const uint32_t freeHeap = ESP.getFreeHeap();
@@ -644,40 +655,23 @@ namespace {
             }
         };
 
-        const UBaseType_t portalWords = (s_portalTaskHandle != nullptr)
-            ? uxTaskGetStackHighWaterMark(s_portalTaskHandle)
-            : 0;
+        const OutputDiagState    outSt  = outputs.getDiagState();
+        const uint8_t            inMsk  = inputs.getRawMask();
+        const MpuCalibrationData cal    = mpuSensor.getCalibrationData();
+        const String             remStr = formatRemainingTime();
 
-        const OutputStackStats     outStk = outputs.stackWordsRemaining();
-        const SupervisorStackStats supStk = supervisor.stackWordsRemaining();
-        const OutputDiagState      outSt  = outputs.getDiagState();
-        const uint8_t              inMsk  = inputs.getRawMask();
-        const MpuCalibrationData   cal    = mpuSensor.getCalibrationData();
-
-        const String remStr = formatRemainingTime();
         appendFmt("{\"remTime\":\"%s\",\"uptime\":\"%us\",\"heap\":\"%u bytes\",\"heapWarn\":%s,",
                   remStr.c_str(),
                   static_cast<unsigned>(millis() / 1000),
                   static_cast<unsigned>(freeHeap),
                   (freeHeap < 20000) ? "true" : "false");
 
-        appendFmt("\"stkInput\":%u,\"stkMpu\":%u,\"stkEvent\":%u,\"stkSuper\":%u,"
-                  "\"stkBlink\":%u,\"stkHaz\":%u,\"stkBrake\":%u,\"stkHorn\":%u,"
-                  "\"stkIgn\":%u,\"stkAux\":%u,\"stkPortal\":%u,\"stkLog\":%u,\"stkUart\":%u,\"stkWdt0\":%u,",
-                  static_cast<unsigned>(inputs.stackWordsRemaining()),
-                  static_cast<unsigned>(mpuSensor.stackWordsRemaining()),
-                  static_cast<unsigned>(events.stackWordsRemaining()),
-                  static_cast<unsigned>(supStk.supervisorWords),
-                  static_cast<unsigned>(outStk.blinkerWords),
-                  static_cast<unsigned>(outStk.hazardWords),
-                  static_cast<unsigned>(outStk.brakeWords),
-                  static_cast<unsigned>(outStk.hornWords),
-                  static_cast<unsigned>(outStk.ignitionWords),
-                  static_cast<unsigned>(outStk.auxRelayWords),
-                  static_cast<unsigned>(portalWords),
-                  static_cast<unsigned>(sysLog.stackWordsRemaining()),
-                  static_cast<unsigned>(extUart.stackWordsRemaining()),
-                  static_cast<unsigned>(supStk.core0WdtWords));
+        appendFmt("\"stacks\":[");
+        size_t stkIdx = 0;
+        for (const auto& s : events.allStackWordsRemaining()) {
+            appendFmt("%s%u", (stkIdx++ > 0) ? "," : "", static_cast<unsigned>(s.freeWords()));
+        }
+        appendFmt("],");
 
         appendFmt("\"brakeReq\":\"%s\",\"hazActive\":\"%s\",\"mpuBrake\":\"%s\",",
                   outSt.brakeRequested ? "YES" : "NO",
@@ -718,6 +712,7 @@ namespace {
         s_server.send(200, "application/json", json);
     }
 
+
     void handleSavePage() {
         resetPortalTimer();
         // 1. Boolean Feature Toggles
@@ -738,6 +733,10 @@ namespace {
         outputs.setIgnition(useIgnition && ignPinOn);
 
         if (useIgnition && !ignPinOn) {
+            outputs.setBrakeActive(false);
+            outputs.setEmergencyBrake(false);
+            outputs.setRelay7(false);
+            outputs.setRelay8(false);
             if (!outputs.getDiagState().hazardActive) {
                 inputs.notifySignalsOff();
                 mpuSensor.setActiveTurnSignal(CMD_OFF);
@@ -1074,3 +1073,13 @@ bool WebPortalController::isRunning() const noexcept {
     return running;
 }
 
+UBaseType_t WebPortalController::stackWordsRemaining() const noexcept {
+    UBaseType_t words = 0;
+    if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (s_portalTaskHandle != nullptr) {
+            words = uxTaskGetStackHighWaterMark(s_portalTaskHandle);
+        }
+        xSemaphoreGive(s_portalMutex);
+    }
+    return words;
+}

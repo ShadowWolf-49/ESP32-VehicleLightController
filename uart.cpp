@@ -143,7 +143,7 @@ namespace {
                 }
             }
 
-            vTaskDelay(pdMS_TO_TICKS(10));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
         }
     }
 
@@ -197,9 +197,16 @@ void UartController::sendCommand(EventType cmd, uint32_t durationMs) const noexc
 }
 
 void UartController::prepareForSleep() const noexcept {
-    if (useExtUart && s_taskHandle != nullptr) {
-        Serial2.flush();
+    if (!useExtUart || s_taskHandle == nullptr) return;
+
+    if (s_txQueue != nullptr) {
+        uint32_t waitedMs = 0;
+        while (uxQueueMessagesWaiting(s_txQueue) > 0 && waitedMs < 60) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            waitedMs += 5;
+        }
     }
+    Serial2.flush();
 }
 
 void UartController::resumeFromSleep() const noexcept {

@@ -52,6 +52,16 @@ struct FactoryDefaults {
 // ============================================================================
 struct ConfigStorage {
     /**
+     * @brief Acquires the shared cross-core NVS mutex (creates it on first use).
+     */
+    bool lockNvs(TickType_t ticksToWait = portMAX_DELAY) const noexcept;
+
+    /**
+     * @brief Releases the shared cross-core NVS mutex.
+     */
+    void unlockNvs() const noexcept;
+
+    /**
      * @brief On first boot, commits all factory defaults to NVS flash.
      *        On all subsequent boots, loads saved settings from NVS into RAM.
      */

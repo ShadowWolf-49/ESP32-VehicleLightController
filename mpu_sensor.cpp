@@ -1,6 +1,7 @@
 #include "mpu_sensor.hpp"
 #include "inputs.hpp"
 #include "logging.hpp"
+#include "storage.hpp"
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Preferences.h>
@@ -131,6 +132,10 @@ namespace {
      * @brief Captures static accel/gyro drift biases, validates chassis stability
      *        and mounting pitch limits, and commits offsets to NVS flash & RAM cache.
      */
+    /**
+     * @brief Captures static accel/gyro drift biases, validates chassis stability
+     *        and mounting pitch limits, and commits offsets to NVS flash & RAM cache.
+     */
     bool runCalibrationRoutine() {
         // Clamp sample count safely to [200..1000] in case a user enters an out-of-range value
         uint16_t sampleCount = mpuCalSamples;
@@ -194,6 +199,11 @@ namespace {
             return false;
         }
 
+        if (!storage.lockNvs()) {
+            sysLog.error(TAG, "Calibration FAILED: Could not acquire NVS mutex");
+            return false;
+        }
+
         Preferences prefs;
         prefs.begin(NVS_NAMESPACE, false);
         prefs.putFloat("gravity",      s_measuredGravity);
@@ -206,6 +216,8 @@ namespace {
         prefs.putFloat("vehiclePitch", s_vehiclePitchRad);
         prefs.putBool("calibrated",    true);
         prefs.end();
+
+        storage.unlockNvs();
 
         // Update RAM cache & reset dynamic tracking filters
         publishCalibrationCache(true);
@@ -220,6 +232,7 @@ namespace {
         sendMpuEvent(CMD_CALIBRATED);
         return true;
     }
+
     // ========================================================================
     // 4. Automated Brake & Turn Signal Cancellation Algorithms
     // ========================================================================
@@ -227,7 +240,7 @@ namespace {
      * @brief Evaluates gravity-compensated forward acceleration with dual-threshold
      *        hysteresis and physical brake pedal interlocks.
      */
-   void updateBrakeDetection(float vehicleAccelY, uint32_t now) {
+    void updateBrakeDetection(float vehicleAccelY, uint32_t now) {
         const bool brakeActive   = peekMailbox(s_brakeStateMailbox, false);
         const bool physicalBrake = peekMailbox(s_physBrakeMailbox, false);
 
@@ -498,8 +511,6 @@ namespace {
             vTaskDelay(pdMS_TO_TICKS(delayMs));
         }
     }
-
-
 } // namespace
 
 // ============================================================================
@@ -552,12 +563,18 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
     s_mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 
     // 3. Load NVS calibration into RAM cache or run cold-boot calibration
+    if (!storage.lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex in MpuController::begin()");
+        return ESP_ERR_TIMEOUT;
+    }
+
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
     const bool isCalibrated = prefs.getBool("calibrated", false);
 
     if (!isCalibrated) {
         prefs.end();
+        storage.unlockNvs();
         if (!runCalibrationRoutine()) {
             sysLog.error(TAG, "Cold-boot calibration failed. Auto-brake disabled until calibrated.");
             s_brakeAvailable = false;
@@ -574,6 +591,7 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
         s_staticMountPitchRad = s_vehiclePitchRad;
         s_staticMountPitchDeg = s_vehiclePitchRad * (180.0f / PI);
         prefs.end();
+        storage.unlockNvs();
 
         publishCalibrationCache(true);
         s_brakeAvailable = true;
@@ -590,6 +608,7 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
     sysLog.info(TAG, "Telemetry task started on Core %d", coreId);
     return ESP_OK;
 }
+
 
 bool MpuController::calibrate() const {
     if (!useMPU || !s_available) {

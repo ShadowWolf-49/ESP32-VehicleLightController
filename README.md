@@ -10,7 +10,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 
 * **Dual-Core FreeRTOS Task Separation:**
   * **Core 1 (`APP_CPU` — Real-Time Inputs, Telemetry & Supervision):** Dedicated to IRAM-safe button interrupts & combo state machines (`btn_ctrl_task`), MPU6050 I2C sensor fusion (`mpu_telem_task`), central event routing (`event_ctrl_task`), and 3-profile power/light-sleep management (`supervisor_task`).
-  * **Core 0 (`PRO_CPU` — Dedicated Output Subsystems, UART2, Logger & Wi-Fi Portal):** Runs 5 independent output tasks (`blinker_task`, `hazard_task`, `brake_task`, `horn_task`, `ignition_task`) with a mutex-protected corner arbitrator, external ESP32-to-ESP32 `Serial2` communication (`uart2_task`), asynchronous Serial/RAM ring-buffer logging (`log_worker_task`), and the captive Wi-Fi configuration/diagnostics/OTA server (`web_portal_task`), plus a Core 0 hardware watchdog heartbeat (`core0_wdt_task`).
+  * **Core 0 (`PRO_CPU` — Dedicated Output Subsystems, UART2, Logger & Wi-Fi Portal):** Runs 6 independent output tasks (blinker_task, hazard_task, brake_task, horn_task, ignition_task, aux_relay_task) with a mutex-protected corner arbitrator, external ESP32-to-ESP32 `Serial2` communication (`uart2_task`), asynchronous Serial/RAM ring-buffer logging (`log_worker_task`), and the captive Wi-Fi configuration/diagnostics/OTA server (`web_portal_task`), plus a Core 0 hardware watchdog heartbeat (`core0_wdt_task`).
 * **Smart Priority Masking & Phase-Locked Brake/Hazard Blending:**
   * **Corner Priority Arbitrator:** Enforces deterministic output priority across all 4 corner lights: `Calibration 3x Flash > Hazards > Turn Signals > Brake Lights`.
   * **Turn + Brake Priority:** When braking while a turn signal is active, the turning side flashes cleanly (both ON and OFF phases) while the opposite rear light maintains brake illumination.
@@ -24,7 +24,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
   * Hazards trigger cleanly upon button release; holding **Hazard** acts as a modifier key so **Hazard + Horn** launches the Web Portal even when Ignition is OFF, and **Hazard + Left + Right** triggers MPU6050 calibration.
 * **External ESP32-to-ESP32 UART2 Bridge (`Serial2` — Optional):**
   * Bidirectional `115200` baud ASCII link on **GPIO 15 (RX)** and **GPIO 23 (TX)** using XOR-checksummed frames (`$<CMD_ID>,<DURATION_MS>*<HEX>\n`), complete with Light-Sleep `LOW`-level RX wakeup.
-* **6 Active Output Circuits + 2 Spare Relays:** Drives Front Left, Front Right, Rear Left/Brake, Rear Right/Brake, Running Lights (DRLs tied to Ignition ON), and Horn, leaving 2 onboard relays (`GPIO 12`, `GPIO 13`) spare for future accessories.
+* **8 Onboard Relay Circuits:** Drives Front Left, Front Right, Rear Left/Brake, Rear Right/Brake, Running Lights (DRLs tied to Ignition ON), and Horn, plus 2 auxiliary relays (`GPIO 12`, `GPIO 13`) controllable over UART2 (`CMD_RELAY7_ON/OFF`, `CMD_RELAY8_ON/OFF`).
 * **3-Profile Power & ESP32 Light-Sleep Supervisor:**
   * **Profile 1 (Active):** Full system active with MPU6050 telemetry running (stays permanently active when `useIgnition = false` and `useLightSleep = false`).
   * **Profile 2 (Stationary — Ignition OFF, Hazards or Timed Web Portal Active):** Places MPU6050 into low-power hardware sleep while keeping Hazards and/or the Wi-Fi configuration portal running.
@@ -32,7 +32,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 * **Dual-Core Hardware Task Watchdog (`esp_task_wdt`):** Monitors both Core 0 (`core0_wdt_task`) and Core 1 (`supervisor_task`) with a `3s` panic timeout and cleanly unsubscribes/re-subscribes across Light Sleep transitions.
 * **Captive Wi-Fi Configuration, Live Diagnostics, Live Logs & Safe OTA Portal:**
   * Launches a Wi-Fi Access Point (`Vehicle_Light_Config`) with wildcard DNS captive portal redirection (`http://192.168.4.1`) automatically on Ignition ON / standalone boot (when `autoLaunchWebOnIgn` is enabled) or manually via **Hazard + Horn**.
-  * Displays all timing settings in **seconds (`sec`)** (supporting decimals like `0.4` or `.4`) and flash rates as **full periods**, includes inline **Revert to Default (`↺`)** buttons next to any modified setting, live 1-second session countdown across all pages (with `0 = Never (Always On)` support), live RAM updates, persistent NVS flash saves (`"VLC_Cfg"` namespace), factory reset, remote reboot, background MPU6050 calibration, `0.1s` live hardware I/O & 13-task stack headroom diagnostics, a live 30-line RAM ring-buffer log viewer, and validated OTA (`.bin`) firmware updates with automatic output shutdown.
+  * Displays all timing settings in **seconds (`sec`)** (supporting decimals like `0.4` or `.4`) and flash rates as **full periods**, includes inline **Revert to Default (`↺`)** buttons next to any modified setting, live 1-second session countdown across all pages (with `0 = Never (Always On)` support), live RAM updates, persistent NVS flash saves (`"VLC_Cfg"` namespace), factory reset, remote reboot, background MPU6050 calibration, `0.1s` live hardware I/O & 14-task stack headroom diagnostics, a live 30-line RAM ring-buffer log viewer, and validated OTA (`.bin`) firmware updates with automatic output shutdown.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 | **Core 1 (`APP_CPU`)** | `supervisor_task` (`supervisor.cpp`) | `4` (Normal) | 3-profile power state machine, Core 1 WDT heartbeat, and Light-Sleep manager |
 | **Core 0 (`PRO_CPU`)** | `blinker_task`, `hazard_task`, `brake_task` (`outputs.cpp`) | `9` (High) | Deterministic turn-signal, hazard, brake strobe, and phase-locked hazard duty timing |
 | **Core 0 (`PRO_CPU`)** | `horn_task` (`outputs.cpp`) | `7` (Medium) | Dedicated Horn relay controller |
-| **Core 0 (`PRO_CPU`)** | `ignition_task` (`outputs.cpp`) | `5` (Normal) | Dedicated Running Lights (DRL) relay controller |
+| **Core 0 (`PRO_CPU`)** | `ignition_task`, `aux_relay_task` (`outputs.cpp`) | `5` (Normal) | Dedicated Running Lights (DRL) and Auxiliary Relay 7 & 8 controllers |
 | **Core 0 (`PRO_CPU`)** | `uart2_task` (`uart.cpp`) | `5` (Normal) | External ESP32-to-ESP32 `Serial2` XOR-checksummed frame TX/RX bridge |
 | **Core 0 (`PRO_CPU`)** | `web_portal_task` (`web_portal.cpp`) | `3` (Low) | Captive DNS server, HTTP settings/diagnostics/logs/about pages, and OTA updater |
 | **Core 0 (`PRO_CPU`)** | `log_worker_task` (`logging.cpp`) | `2` (Low) | Non-blocking Serial UART output and 30-entry RAM ring-buffer storage |
@@ -60,7 +60,7 @@ Modern vehicle lighting requires immediate, deterministic response for safety-cr
 ├── storage.hpp / storage.cpp       # NVS ("VLC_Cfg") first-boot initialization, save, load, and factory reset
 ├── inputs.hpp / inputs.cpp         # IRAM button ISR, debounce/combo state machine, and sleep handshake
 ├── mpu_sensor.hpp / mpu_sensor.cpp # MPU6050 calibration ("IMU_Cal"), complementary filter, auto-brake & yaw cancel
-├── outputs.hpp / outputs.cpp       # 5 independent output tasks, corner priority arbitrator, and diagnostics state
+├── outputs.hpp / outputs.cpp       # 6 independent output tasks, corner priority arbitrator, and diagnostics state
 ├── dispatcher.hpp / dispatcher.cpp # Core 1 central event router for buttons, MPU events, Ignition, and Web Portal
 ├── uart.hpp / uart.cpp             # External ESP32-to-ESP32 Serial2 XOR-checksummed command & telemetry bridge
 ├── supervisor.hpp / supervisor.cpp # 3-profile power manager, dual-core WDT, and ESP32 Light-Sleep supervisor
@@ -140,7 +140,7 @@ $<CMD_ID>,<DURATION_MS>*<XOR_HEX>\n
 1. Install the latest Arduino IDE.
 2. Open **File > Preferences** and add the Espressif ESP32 board manager URL to *Additional Boards Manager URLs*:
    ```text
-   https://githubusercontent.com
+      https://espressif.github.io/arduino-esp32/package_esp32_index.json
    ```
 3. Go to **Tools > Board > Boards Manager**, search for **esp32** by Espressif Systems, and click **Install** (ESP32 Arduino Core 3.x / ESP-IDF 5.x).
 4. Select **Tools > Board > ESP32 Arduino > ESP32 Dev Module** and choose a partition scheme with OTA support (such as *Default 4MB with spiffs* or *Minimal SPIFFS*).
@@ -239,9 +239,13 @@ All 40 runtime parameters are stored on first boot and persisted in Non-Volatile
 * ~~Add OTA to web configuration~~ *(Completed)*
 * ~~Add live RAM ring-buffer log viewer to web portal~~ *(Completed)*
 * ~~Add external ESP32-to-ESP32 UART2 command & telemetry bridge~~ *(Completed)*
-* Add remote start integration:
-  * Tachometer / RPM pulse input to verify engine running state
-  * Secondary ESP32 wireless remote fob over UART2 (press-and-hold to start / press-and-hold to stop)
+* Add remote start & CAN-Bus / LoRa integration via optional companion ESP32 project (UART2):
+  * **Separate Companion Firmware (CAN-Bus + LoRa Gateway):** An optional, standalone second ESP32 project that reads vehicle CAN-bus telemetry (RPM, gear position, speed, and safety interlocks) and receives long-range LoRa fob commands (press-and-hold to start / press-and-hold to stop), communicating with this lighting controller over the existing UART2 ASCII bridge.
+  * **Main Controller Expansion:** Support incoming UART2 telemetry and remote-start sequencing/interlock commands when paired with the companion module, while remaining 100% standalone when `useExtUart` is disabled.
+* Architecture & modularity refactor (Full 3-Tier Decoupling):
+  * **Tier 0 (`config.hpp` / `config.cpp`):** Centralize shared data structs (`FactoryDefaults`, `OutputDiagState`, `MpuCalibrationData`, `TaskStackInfo`), cross-core NVS mutex (`lockNvs()`/`unlockNvs()`), global `postSystemEvent()` queue helper, and `__attribute__((weak))` subsystem hooks.
+  * **Tier 1 (Independent Subsystems):** Decouple `logging`, `storage`, `inputs`, `outputs`, `mpu_sensor`, `uart`, `web_portal`, and `supervisor` so each module includes only `config.hpp` (+ SDK headers) and communicates via events or weak hooks—allowing any optional `.cpp` module to be omitted without build errors.
+  * **Tier 2 (`dispatcher.hpp` / `dispatcher.cpp` & `.ino`):** Route all cross-module coordination through `EventDispatcher` and enforce single-header `.cpp` includes (`#include "<module>.hpp"` only) across all files.
 
 ## Automotive Safety Disclaimer
 

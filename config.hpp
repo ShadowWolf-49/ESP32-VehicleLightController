@@ -85,7 +85,7 @@ constexpr size_t   kLogLineMaxLength  = 128;    // Max character length per form
 // RX uses G34 (GPIO 34, input-only with Light Sleep LOW-level wake support; add 10k pull-up to 3V3)
 // TX uses G23 - LED (GPIO 23, clean output with no boot-strapping conflicts)
 constexpr uint32_t kExtUartBaudRate   = 115200; // External ESP32-to-ESP32 UART2 baud rate
-constexpr uint8_t  kExtUartRxPin      = 15;     // G34: Input-only UART2 RX pin
+constexpr uint8_t  kExtUartRxPin      = 15;     // G15: UART2 RX pin
 constexpr uint8_t  kExtUartTxPin      = 23;     // G23 - LED: Clean UART2 TX output pin
 // ============================================================================
 // 5. Hardware Button Count & Global Button Instances (Defined in config.cpp)

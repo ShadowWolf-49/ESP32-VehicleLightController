@@ -35,7 +35,6 @@ namespace {
     struct BlinkerCommand {
         BlinkerCmdType type       = BLINK_CMD_OFF;
         uint32_t       durationMs = 0;
-        uint8_t        seq        = 0;
     };
 
     struct BrakeCommand {
@@ -547,13 +546,13 @@ if (xTaskCreatePinnedToCore(&runBlinkerTask, "blinker_task", kBlinkerTaskStack, 
     return ESP_ERR_NO_MEM;
 }
 
-    sysLog.info(TAG, "Initialized 5 output tasks (%u channels)", NUM_OUTPUTS);
+    sysLog.info(TAG, "Initialized 6 output tasks (%u channels)", NUM_OUTPUTS);
     return ESP_OK;
 }
 
 void enqueueBlinkerCmd(BlinkerCmdType type, uint32_t durationMs = 0) {
     if (s_blinkerCmdMailbox != nullptr) {
-        const BlinkerCommand cmd{type, durationMs, 0};
+        const BlinkerCommand cmd{type, durationMs};
         xQueueSend(s_blinkerCmdMailbox, &cmd, 0);
     }
 }

@@ -2,7 +2,37 @@
 
 All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are documented in this file.
 
+## - 2026-12-05
+
+*Upgraded from **V1.1.0** to to **V1.1.1**.*
+
+### Added
+- **Dynamic 1-Line-Per-Task Stack Registry (`dispatcher.hpp`, `dispatcher.cpp`, `web_portal.cpp`, `web_portal.hpp`):**
+  - Added `TaskStackInfo` / `TaskStackList` and `events.allStackWordsRemaining()` using a `constexpr` Flash table of stateless stack-reader lambdas across all 14 FreeRTOS tasks.
+  - Added `WebPortalController::stackWordsRemaining()` and updated `/diagnostics` HTML generation, `/diag-data` JSON serialization, and client-side JavaScript to iterate dynamically over the task list.
+
+### Changed
+- **Centralized UART2 Event & Sleep Routing (`dispatcher.cpp`, `supervisor.cpp`, `uart.cpp`):**
+  - Routed `CMD_SLEEP_ENTER` and `CMD_WAKE_UP` through `EventDispatcher` so all `extUart` control is isolated to `setup()` and `dispatcher.cpp`, removing `uart.hpp` dependencies from `supervisor.cpp` and `web_portal.cpp`.
+  - Updated `uart2_task` to block on `ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10))` for zero-latency wakeup when `extUart.resumeFromSleep()` is called.
+- **Documentation & Roadmap (`README.md`):**
+  - Documented the optional companion **ESP32 CAN-Bus + LoRa Gateway** project (OBD-II/CAN RPM & gear telemetry + long-range LoRa remote start over UART2).
+  - Documented the planned 3-tier file decoupling and single-include `.cpp` architecture refactor.
+
+### Fixed
+- **Cross-Core NVS Thread Safety (`storage.hpp`, `storage.cpp`, `mpu_sensor.cpp`):**
+  - Added a shared FreeRTOS mutex (`storage.lockNvs()` / `storage.unlockNvs()`) serializing `Preferences` NVS flash writes between Core 0 (`web_portal_task`) and Core 1 (`mpu_telem_task` calibration).
+- **UART2 Light-Sleep TX Drain (`uart.cpp`):**
+  - Updated `UartController::prepareForSleep()` to wait until `s_txQueue` drains completely before calling `Serial2.flush()` prior to entering ESP32 Light Sleep.
+- **Ignition-OFF Output & Relay Cleanup (`dispatcher.cpp`, `web_portal.cpp`, `storage.cpp`):**
+  - Cleared active auto-brake, emergency strobe, and auxiliary relays (`OutRelay7`, `OutRelay8`) immediately on `CMD_IGNITION_OFF`, settings saves, and factory resets when `useIgnition` is enabled.
+- **Web Portal HTML Escaping & JSON Buffer Headroom (`web_portal.cpp`):**
+  - Added `escapeHtml()` sanitization when rendering `AP_SSID` and `AP_PASS` text inputs to prevent quotes or angle brackets from breaking form HTML.
+  - Increased `/diag-data` static JSON response buffer from `1536` to `2048` bytes.
+
 ## - 2026-12-04
+
+*Upgraded from **V1.0.0** to **V1.1.0**.*
 
 ### Added
 - **External ESP32 UART2 Communication (`uart.hpp`, `uart.cpp`):**
