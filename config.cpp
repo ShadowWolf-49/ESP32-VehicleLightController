@@ -1,5 +1,16 @@
 #include "config.hpp"
 
+namespace {
+    const char* formatFirmwareVersion() {
+        static char buf[20];
+        snprintf(buf, sizeof(buf), "v%u.%u.%u",
+                 kFwVersionMajor, kFwVersionMinor, kFwVersionPatch);
+        return buf;
+    }
+} // namespace
+
+const char* const kFirmwareVersion = formatFirmwareVersion();
+
 // ============================================================================
 // 1. Hardware GPIO input Pin Assignments
 // ============================================================================

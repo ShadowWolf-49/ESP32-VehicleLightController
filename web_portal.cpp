@@ -289,8 +289,9 @@ namespace {
 
         String html;
         html.reserve(14500);
-        html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                  "<title>Vehicle Light Controller</title><style>"
+        html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>");
+        html += kProgramName;
+        html += F("</title><style>"
                   "body{font-family:Arial,sans-serif;background:#121212;color:#eee;margin:0;padding:15px;}"
                   "h2{color:#4db8ff;margin-bottom:5px;}h3{color:#ffcc00;border-bottom:1px solid #333;padding-bottom:4px;margin-top:20px;}"
                   ".timer{color:#aaa;font-size:0.9em;margin-bottom:12px;}"
@@ -312,9 +313,11 @@ namespace {
                   ".btn-ram{background:#0288d1;color:#fff;}.btn-flash{background:#2e7d32;color:#fff;}"
                   "</style></head><body>");
 
-        html += F("<h2>ESP32 Vehicle Light Controller</h2>");
+        html += kProgramName;
+        html += F("</h2>");
         html += buildTimerHeader(false);
         html += buildNavBar("cfg");
+
 
         if (statusBanner.length() > 0) {
             const bool isErr = statusBanner.startsWith("ERROR");
@@ -541,8 +544,9 @@ namespace {
     String buildAboutHTML() {
         String html;
         html.reserve(4800);
-        html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                  "<title>About - Vehicle Light Controller</title><style>"
+        html += F("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>About - ");
+        html += kProgramName;
+        html += F("</title><style>"
                   "body{font-family:Arial,sans-serif;background:#121212;color:#eee;margin:0;padding:15px;line-height:1.45;}"
                   "h2{color:#4db8ff;margin-bottom:5px;}h3{color:#ffcc00;border-bottom:1px solid #333;padding-bottom:4px;margin-top:20px;}"
                   ".ver{color:#81c784;font-size:0.85em;font-weight:bold;margin-bottom:4px;}"
@@ -556,8 +560,10 @@ namespace {
                   ".row:last-child{border-bottom:none;}.pin{font-family:monospace;color:#81c784;font-weight:bold;}"
                   "</style></head><body>");
 
-        html += F("<h2>ESP32 Multi-Core Vehicle Light Controller</h2>"
-                  "<div class='ver'>Firmware Version: v1.1.0</div>");
+        html += kProgramName;
+        html += F("</h2><div class='ver'>Firmware Version: ");
+        html += kFirmwareVersion;
+        html += F("</div>");
         html += buildTimerHeader(false);
         html += buildNavBar("about");
 
@@ -660,7 +666,8 @@ namespace {
         const MpuCalibrationData cal    = mpuSensor.getCalibrationData();
         const String             remStr = formatRemainingTime();
 
-        appendFmt("{\"remTime\":\"%s\",\"uptime\":\"%us\",\"heap\":\"%u bytes\",\"heapWarn\":%s,",
+        appendFmt("{\"version\":\"%s\",\"remTime\":\"%s\",\"uptime\":\"%us\",\"heap\":\"%u bytes\",\"heapWarn\":%s,",
+                  kFirmwareVersion,
                   remStr.c_str(),
                   static_cast<unsigned>(millis() / 1000),
                   static_cast<unsigned>(freeHeap),
@@ -712,7 +719,6 @@ namespace {
         s_server.send(200, "application/json", json);
     }
 
-
     void handleSavePage() {
         resetPortalTimer();
         // 1. Boolean Feature Toggles
@@ -735,8 +741,6 @@ namespace {
         if (useIgnition && !ignPinOn) {
             outputs.setBrakeActive(false);
             outputs.setEmergencyBrake(false);
-            outputs.setRelay7(false);
-            outputs.setRelay8(false);
             if (!outputs.getDiagState().hazardActive) {
                 inputs.notifySignalsOff();
                 mpuSensor.setActiveTurnSignal(CMD_OFF);

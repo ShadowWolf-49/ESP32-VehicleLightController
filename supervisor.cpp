@@ -47,8 +47,10 @@ namespace {
 
         const OutputDiagState st = outputs.getDiagState();
         return st.frontLeft || st.frontRight || st.rearLeft || st.rearRight ||
-               st.horn || st.brakeRequested || st.hazardActive;
+               st.horn || st.brakeRequested || st.hazardActive ||
+               st.relay7 || st.relay8;
     }
+
 
     void configureSleepWakePins(bool enable) {
         const gpio_int_type_t wakeLevel = kActiveLowButtons ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
@@ -130,18 +132,20 @@ namespace {
                 esp_task_wdt_reset();
             }
 
-            const uint32_t now          = millis();
-            const bool     ignPinOn     = (inputs.getRawMask() & kMaskIgnition) != 0;
-            const bool     hazardActive = outputs.getDiagState().hazardActive;
-            const bool     portalBlocks = (portalTimeoutMs > 0) && webPortal.isRunning();
-            const bool     systemActive = useIgnition
+            const uint32_t        now          = millis();
+            const bool            ignPinOn     = (inputs.getRawMask() & kMaskIgnition) != 0;
+            const OutputDiagState outDiag      = outputs.getDiagState();
+            const bool            auxActive    = outDiag.relay7 || outDiag.relay8;
+            const bool            hazardActive = outDiag.hazardActive;
+            const bool            portalBlocks = (portalTimeoutMs > 0) && webPortal.isRunning();
+            const bool            systemActive = useIgnition
                 ? ignPinOn
                 : (!useLightSleep || anySignalOrInputActive());
 
             PowerProfile targetProfile = PROFILE_STANDBY;
             if (systemActive) {
                 targetProfile = PROFILE_ACTIVE;
-            } else if (hazardActive || portalBlocks) {
+            } else if (hazardActive || auxActive || portalBlocks) {
                 targetProfile = PROFILE_PARTIAL;
             }
 
@@ -180,9 +184,11 @@ namespace {
             if (activeProfile == PROFILE_STANDBY && useLightSleep &&
                 (now - standbyStartMs >= sleepDelayMs)) {
 
-                // Double-check no input, output, or timed portal woke up in the last millisecond
+                // Double-check no input, output, aux relay, or timed portal woke up in the last millisecond
+                const OutputDiagState sleepCheckDiag = outputs.getDiagState();
                 const bool wokeBeforeSleep = useIgnition
-                    ? (((inputs.getRawMask() & (kMaskIgnition | kMaskHazard)) != 0) || outputs.getDiagState().hazardActive)
+                    ? (((inputs.getRawMask() & (kMaskIgnition | kMaskHazard)) != 0) ||
+                       sleepCheckDiag.hazardActive || sleepCheckDiag.relay7 || sleepCheckDiag.relay8)
                     : anySignalOrInputActive();
 
                 if (wokeBeforeSleep || ((portalTimeoutMs > 0) && webPortal.isRunning())) {

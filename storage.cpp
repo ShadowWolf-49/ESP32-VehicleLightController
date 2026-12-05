@@ -302,8 +302,6 @@ void ConfigStorage::resetDefaults() const {
     if (useIgnition && !ignPinOn) {
         outputs.setBrakeActive(false);
         outputs.setEmergencyBrake(false);
-        outputs.setRelay7(false);
-        outputs.setRelay8(false);
         if (!outputs.getDiagState().hazardActive) {
             inputs.notifySignalsOff();
             mpuSensor.setActiveTurnSignal(CMD_OFF);

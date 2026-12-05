@@ -5,6 +5,17 @@
 #include "freertos/FreeRTOS.h"
 
 // ============================================================================
+// 0. Firmware Identity & Semantic Version
+// ============================================================================
+constexpr const char* kProgramName    = "ESP32 Multi-Core Vehicle Light Controller";
+constexpr uint8_t     kFwVersionMajor = 1;
+constexpr uint8_t     kFwVersionMinor = 1;
+constexpr uint8_t     kFwVersionPatch = 1;
+
+// Formatted version string helper (Defined in config.cpp, e.g., "v1.1.1")
+extern const char* const kFirmwareVersion;
+
+// ============================================================================
 // 1. Global Command Event Types & Queue Message Payload
 // ============================================================================
 enum EventType : uint8_t {

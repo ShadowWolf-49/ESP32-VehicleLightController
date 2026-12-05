@@ -137,8 +137,6 @@ namespace {
                     outputs.setBlinkersOff();
                     outputs.setBrakeActive(false);
                     outputs.setEmergencyBrake(false);
-                    outputs.setRelay7(false);
-                    outputs.setRelay8(false);
                     webPortal.stop();
                 }
                 break;

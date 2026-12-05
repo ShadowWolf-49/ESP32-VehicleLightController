@@ -23,7 +23,7 @@ void setup() {
 
   // 2. Initialize asynchronous Serial and/or 30-entry RAM log buffer
   sysLog.begin();
-  sysLog.info(TAG, "Starting Vehicle Light Controller...");
+  sysLog.info(TAG, "Starting %s (%s)...", kProgramName, kFirmwareVersion);
 
   // 3. Configure output GPIOs to safe OFF and start all 5 output tasks
   if (outputs.begin() != ESP_OK) {

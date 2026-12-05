@@ -447,11 +447,8 @@ namespace {
         bool prevR8 = false;
 
         while (true) {
-            const bool r7Req = peekMailbox(s_relay7CmdMailbox, false);
-            const bool r8Req = peekMailbox(s_relay8CmdMailbox, false);
-
-            const bool r7Lit = (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) && r7Req;
-            const bool r8Lit = (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) && r8Req;
+            const bool r7Lit = peekMailbox(s_relay7CmdMailbox, false);
+            const bool r8Lit = peekMailbox(s_relay8CmdMailbox, false);
 
             if (r7Lit != prevR7) {
                 prevR7 = r7Lit;
@@ -465,6 +462,7 @@ namespace {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
+
 
 } // namespace
 // ============================================================================
