@@ -160,7 +160,7 @@ $<CMD_ID>,<DURATION_MS>*<XOR_HEX>\n
 1. Install the latest Arduino IDE.
 2. Open **File > Preferences** and add the Espressif ESP32 board manager URL to *Additional Boards Manager URLs*:
    ```text
-   https://github.io
+   https://espressif.github.io/arduino-esp32/package_esp32_index.json
    ```
 3. Go to **Tools > Board > Boards Manager**, search for **esp32** by Espressif Systems, and click **Install** (ESP32 Arduino Core 3.x / ESP-IDF 5.x).
 4. Select **Tools > Board > ESP32 Arduino > ESP32 Dev Module** and choose a partition scheme with OTA support (such as *Default 4MB with spiffs* or *Minimal SPIFFS*).
@@ -262,9 +262,8 @@ All 41 runtime parameters are stored on first boot and persisted in Non-Volatile
   * **Separate Companion Firmware ([ESP32 CAN-Bus & LoRa Vehicle Gateway](../ESP32-Vehicle-Gateway) & [ESP32 LoRa Remote Key Fob](../ESP32-Remote-Keyfob)):** Optional standalone ESP32 projects that read vehicle CAN-bus telemetry (RPM, gear position, speed, and safety interlocks) and receive long-range LoRa fob commands (press-and-hold to start / press-and-hold to stop), driving **Relay 7 (`GPIO 12`)** and **Relay 8 (`GPIO 13`)** on this controller via `CMD_RELAY7_ON/OFF` and `CMD_RELAY8_ON/OFF` (plus horn and all-lamps finder commands) over the existing UART2 ASCII bridge.
   * **Main Controller Compatibility:** Already supports auxiliary relay actuation (`CMD_RELAY7_ON/OFF`, `CMD_RELAY8_ON/OFF`), horn/all-lamps/hazard triggers, and Light-Sleep wakeups when paired with the companion gateway, while remaining 100% standalone when `useExtUart` is disabled.
 * Architecture & modularity refactor (**2-Tier Plugin Bus Architecture — V2.x Branch**):
-  * **Tier 0 (`config.hpp` / `config.cpp`):** Centralize shared data structs (`FactoryDefaults`, `OutputDiagState`, `MpuCalibrationData`, `TaskStackInfo`), cross-core NVS mutex (`lockNvs()`/`unlockNvs()`), global `postSystemEvent()` queue helper, and `__attribute__((weak))` subsystem hooks.
-  * **Tier 1 (Independent Subsystems):** Decouple `logging`, `storage`, `inputs`, `outputs`, `mpu_sensor`, `uart`, `web_portal`, and `supervisor` so each module includes only `config.hpp` (+ SDK headers) and communicates via events or weak hooks—allowing any optional `.cpp` module to be omitted without build errors.
-  * **Tier 2 (`dispatcher.hpp` / `dispatcher.cpp` & `.ino`):** Route all cross-module coordination through `EventDispatcher` and enforce single-header `.cpp` includes (`#include "<module>.hpp"` only) across all files.
+  * **Tier 1 (`config.hpp` / `config.cpp`/ `dispatcher.hpp` / `dispatcher.cpp` / `.ino`):** Centralize shared data structs (`FactoryDefaults`, `OutputDiagState`, `MpuCalibrationData`, `TaskStackInfo`), cross-core NVS mutex (`lockNvs()`/`unlockNvs()`), global `postSystemEvent()` queue helper, and `__attribute__((weak))` subsystem hooks.
+  * **Tier 2 (Independent Subsystems):** Decouple `logging`, `storage`, `inputs`, `outputs`, `mpu_sensor`, `uart`, `web_portal`, and `supervisor` so each module includes only `config.hpp` (+ SDK headers) and communicates via events or weak hooks—allowing any optional `.cpp` module to be omitted without build errors.
 
 ## Automotive Safety Disclaimer
 

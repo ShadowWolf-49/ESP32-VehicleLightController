@@ -521,34 +521,34 @@ void OutputController::allLampsOff() const noexcept {
 }
 
 void OutputController::flashAllCorners(uint8_t flashes, uint32_t onMs, uint32_t offMs) const {
+    const bool restoreAllLamps = peekMailbox(s_allLampsOutMailbox, false);
+
     setBlinkersOff();
     setHazardActive(false);
-    writeMailbox(s_calFlashMailbox, true);
 
     for (uint8_t i = 0; i < flashes; ++i) {
-        if (s_gpioMutex != nullptr && xSemaphoreTake(s_gpioMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            writePin(kPinFrontLeft,  true);
-            writePin(kPinFrontRight, true);
-            writePin(kPinRearLeft,   true);
-            writePin(kPinRearRight,  true);
-            xSemaphoreGive(s_gpioMutex);
-        }
+        writePin(kPinFrontLeft,  true);
+        writePin(kPinFrontRight, true);
+        writePin(kPinRearLeft,   true);
+        writePin(kPinRearRight,  true);
         vTaskDelay(pdMS_TO_TICKS(onMs));
 
-        if (s_gpioMutex != nullptr && xSemaphoreTake(s_gpioMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            writePin(kPinFrontLeft,  false);
-            writePin(kPinFrontRight, false);
-            writePin(kPinRearLeft,   false);
-            writePin(kPinRearRight,  false);
-            xSemaphoreGive(s_gpioMutex);
-        }
+        writePin(kPinFrontLeft,  false);
+        writePin(kPinFrontRight, false);
+        writePin(kPinRearLeft,   false);
+        writePin(kPinRearRight,  false);
         if (i + 1 < flashes) {
             vTaskDelay(pdMS_TO_TICKS(offMs));
         }
     }
 
-    writeMailbox(s_calFlashMailbox, false);
-    applyCornerLights();
+    if (restoreAllLamps) {
+        writeMailbox(s_allLampsOutMailbox, true);
+        writePin(kPinFrontLeft,  true);
+        writePin(kPinFrontRight, true);
+        writePin(kPinRearLeft,   true);
+        writePin(kPinRearRight,  true);
+    }
 }
 
 void OutputController::allOff() const noexcept {
