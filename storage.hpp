@@ -1,12 +1,14 @@
 #pragma once
 
 #include <Arduino.h>
+#include "esp_err.h"
+#include "freertos/FreeRTOS.h"
 #include "config.hpp"
 
 struct FactoryDefaults {
-    bool           captured = false;
     HazardOffStyle hazardOffStyle;
     bool           useIgnition;
+    uint32_t       debounceDelayMs;
     uint32_t       comboWindowMs;
     uint32_t       calIgnWindowMs;
     bool           useLogging;
@@ -65,12 +67,17 @@ struct ConfigStorage {
      * @brief On first boot, commits all factory defaults to NVS flash.
      *        On all subsequent boots, loads saved settings from NVS into RAM.
      */
-    void begin() const;
+    esp_err_t begin() const;
 
     /**
      * @brief Saves all current RAM runtime configuration variables into NVS flash.
      */
     void save() const;
+
+    /**
+     * @brief Loads saved runtime configuration variables from NVS flash into RAM.
+     */
+    void load() const;
 
     /**
      * @brief Restores all runtime configuration variables to factory defaults

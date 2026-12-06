@@ -29,7 +29,7 @@ namespace {
      *        and pushes the decoded ButtonEvent into InputController's queue.
      */
     void processRxFrame(char* line) {
-        if (line[0] != '$') {
+        if (line == nullptr || line[0] != '$') {
             return;
         }
 
@@ -63,7 +63,7 @@ namespace {
         *comma = '\0';
 
         const unsigned long cmdVal = strtoul(payload, &endPtr, 10);
-        if (endPtr == payload || cmdVal > static_cast<unsigned long>(CMD_RELAY8_OFF)) {
+        if (endPtr == payload || cmdVal > static_cast<unsigned long>(CMD_ALL_LAMPS_OFF)) {
             sysLog.warn(TAG, "Invalid EventType ID: %lu", cmdVal);
             return;
         }
@@ -72,8 +72,11 @@ namespace {
 
         // Echo-loop guard: only accept commands meant for ESP2 -> ESP1 control
         // (ignores any echoed CMD_BRAKE_ON/OFF or CMD_IGNITION_ON/OFF frames)
-        if (rxCmd != CMD_RELAY7_ON && rxCmd != CMD_RELAY7_OFF &&
-            rxCmd != CMD_RELAY8_ON && rxCmd != CMD_RELAY8_OFF) {
+        if (rxCmd != CMD_HAZARD_ON && rxCmd != CMD_OFF &&
+            rxCmd != CMD_HORN_ON && rxCmd != CMD_HORN_OFF &&
+            rxCmd != CMD_RELAY7_ON && rxCmd != CMD_RELAY7_OFF &&
+            rxCmd != CMD_RELAY8_ON && rxCmd != CMD_RELAY8_OFF &&
+            rxCmd != CMD_ALL_LAMPS_ON && rxCmd != CMD_ALL_LAMPS_OFF) {
             sysLog.debug(TAG, "Ignored non-ESP2 command ID: %lu", cmdVal);
             return;
         }
@@ -96,7 +99,6 @@ namespace {
             }
         }
     }
-
     void runUartTask(void* arg) {
         char   rxBuf[kMaxFrameLen] = {};
         size_t rxLen               = 0;
@@ -106,7 +108,7 @@ namespace {
         while (true) {
             // 1. Transmit any queued outgoing commands
             while (s_txQueue != nullptr && xQueueReceive(s_txQueue, &txEvt, 0) == pdTRUE) {
-                char payload[32];
+                char payload[28];
                 snprintf(payload, sizeof(payload), "%u,%lu",
                          static_cast<unsigned>(txEvt.type),
                          static_cast<unsigned long>(txEvt.durationMs));
@@ -168,6 +170,7 @@ esp_err_t UartController::begin(UBaseType_t taskPriority, uint32_t stackSize, Ba
     }
 
     Serial2.begin(kExtUartBaudRate, SERIAL_8N1, kExtUartRxPin, kExtUartTxPin);
+    pinMode(kExtUartRxPin, INPUT_PULLUP); // Keep RX idle-HIGH during Light Sleep even if peer is disconnected
 
     if (s_taskHandle == nullptr) {
         BaseType_t res = xTaskCreatePinnedToCore(

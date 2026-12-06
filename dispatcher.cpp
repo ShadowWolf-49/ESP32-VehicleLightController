@@ -1,110 +1,106 @@
 #include "dispatcher.hpp"
-#include "logging.hpp"
 #include "inputs.hpp"
-#include "mpu_sensor.hpp"
 #include "outputs.hpp"
+#include "mpu_sensor.hpp"
 #include "web_portal.hpp"
 #include "supervisor.hpp"
 #include "uart.hpp"
+#include "logging.hpp"
 #include "freertos/task.h"
 
 namespace {
-    constexpr const char* TAG = "DISPATCHER";
-    TaskHandle_t s_eventTaskHandle = nullptr;
+    constexpr const char* TAG = "DISPATCH";
 
-    // ========================================================================
-    // 1. Central Command Event Router
-    // ========================================================================
+    TaskHandle_t s_taskHandle = nullptr;
 
-    /**
-     * @brief Dispatches a single ButtonEvent received from the FreeRTOS queue
-     *        to the appropriate subsystem (MPU interlocks, 5 output tasks, web, etc.).
-     */
-    void handleEvent(const ButtonEvent& evt) {
+    void processEvent(const ButtonEvent& evt) {
         switch (evt.type) {
             // ----------------------------------------------------------------
             // Turn Signals & Hazards
             // ----------------------------------------------------------------
             case CMD_LEFT:
-                sysLog.info(TAG, "CMD_LEFT");
+                outputs.setHazardActive(false);
+                outputs.setLeftBlinker();
                 mpuSensor.setActiveTurnSignal(CMD_LEFT);
-                outputs.setHazardsOff();
-                outputs.setLeftSignal();
+                sysLog.info(TAG, "Left Turn -> ON");
                 break;
 
             case CMD_LEFT_TIME:
-                sysLog.info(TAG, "CMD_LEFT_TIME (%lu ms)", evt.durationMs);
-                outputs.handleLeftRelease(evt.durationMs);
+                outputs.setLeftBlinkerTimed(evt.durationMs);
+                sysLog.debug(TAG, "Left Turn timed release (%lu ms press)", evt.durationMs);
                 break;
 
             case CMD_RIGHT:
-                sysLog.info(TAG, "CMD_RIGHT");
+                outputs.setHazardActive(false);
+                outputs.setRightBlinker();
                 mpuSensor.setActiveTurnSignal(CMD_RIGHT);
-                outputs.setHazardsOff();
-                outputs.setRightSignal();
+                sysLog.info(TAG, "Right Turn -> ON");
                 break;
 
             case CMD_RIGHT_TIME:
-                sysLog.info(TAG, "CMD_RIGHT_TIME (%lu ms)", evt.durationMs);
-                outputs.handleRightRelease(evt.durationMs);
+                outputs.setRightBlinkerTimed(evt.durationMs);
+                sysLog.debug(TAG, "Right Turn timed release (%lu ms press)", evt.durationMs);
                 break;
 
             case CMD_HAZARD_ON:
-                sysLog.info(TAG, "CMD_HAZARD_ON");
-                mpuSensor.setActiveTurnSignal(CMD_HAZARD_ON);
-                outputs.setBlinkersOff();
-                outputs.setHazardsOn();
+                mpuSensor.setActiveTurnSignal(CMD_OFF);
+                outputs.setHazardActive(true);
+                extUart.sendCommand(CMD_HAZARD_ON, 0);
+                sysLog.info(TAG, "Hazards -> ON");
                 break;
 
             case CMD_HAZARD_OFF:
-                sysLog.info(TAG, "CMD_HAZARD_OFF");
-                mpuSensor.setActiveTurnSignal(CMD_OFF);
-                outputs.setHazardsOff();
+                outputs.setHazardActive(false);
+                extUart.sendCommand(CMD_HAZARD_OFF, 0);
+                sysLog.info(TAG, "Hazards -> OFF");
                 break;
 
             case CMD_OFF:
-                sysLog.info(TAG, "CMD_OFF (All signals off)");
                 mpuSensor.setActiveTurnSignal(CMD_OFF);
                 outputs.setBlinkersOff();
-                outputs.setHazardsOff();
+                outputs.setHazardActive(false);
+                extUart.sendCommand(CMD_OFF, 0);
+                sysLog.info(TAG, "Turn Signals / Hazards -> OFF");
                 break;
 
             // ----------------------------------------------------------------
             // Horn & Brake (Physical Switch + MPU6050 Auto-Brake)
             // ----------------------------------------------------------------
             case CMD_HORN_ON:
-                sysLog.info(TAG, "CMD_HORN_ON");
-                outputs.setHorn(true);
+                outputs.setHornActive(true);
+                sysLog.info(TAG, "Horn -> ON");
                 break;
 
             case CMD_HORN_OFF:
-                sysLog.info(TAG, "CMD_HORN_OFF");
-                outputs.setHorn(false);
+                outputs.setHornActive(false);
+                sysLog.info(TAG, "Horn -> OFF");
                 break;
 
             case CMD_BRAKE_ON:
-                sysLog.info(TAG, "CMD_BRAKE_ON (Physical pedal)");
                 mpuSensor.setPhysicalBrakePressed(true);
-                outputs.setBrakeActive(true);
-                extUart.sendCommand(CMD_BRAKE_ON);
+                extUart.sendCommand(CMD_BRAKE_ON, 0);
+                if (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) {
+                    outputs.setBrakeActive(true);
+                }
+                sysLog.debug(TAG, "Physical Brake -> ON");
                 break;
 
             case CMD_BRAKE_OFF:
-                sysLog.info(TAG, "CMD_BRAKE_OFF (Physical pedal)");
                 mpuSensor.setPhysicalBrakePressed(false);
+                extUart.sendCommand(CMD_BRAKE_OFF, 0);
                 if (!useMPUBrake || !mpuSensor.isBrakeActive()) {
                     outputs.setBrakeActive(false);
                 }
-                extUart.sendCommand(CMD_BRAKE_OFF);
+                sysLog.debug(TAG, "Physical Brake -> OFF");
                 break;
 
             case CMD_AUTO_BRAKE_ON:
-                sysLog.info(TAG, "CMD_AUTO_BRAKE_ON (MPU deceleration)");
-                outputs.setBrakeActive(true);
+                if (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) {
+                    outputs.setBrakeActive(true);
+                }
                 break;
 
             case CMD_AUTO_BRAKE_OFF:
-                sysLog.info(TAG, "CMD_AUTO_BRAKE_OFF (MPU deceleration)");
                 outputs.setEmergencyBrake(false);
                 if (!inputs.isBrakePressed()) {
                     outputs.setBrakeActive(false);
@@ -112,101 +108,112 @@ namespace {
                 break;
 
             case CMD_EMERGENCY_BRAKE:
-                sysLog.warn(TAG, "CMD_EMERGENCY_BRAKE");
-                outputs.setEmergencyBrake(true);
+                if (!useIgnition || (inputs.getRawMask() & kMaskIgnition) != 0) {
+                    outputs.setEmergencyBrake(true);
+                }
                 break;
-
             // ----------------------------------------------------------------
-            // Ignition & System Modes
+            // Ignition, Calibration, Portal, Relays & Power States
             // ----------------------------------------------------------------
             case CMD_IGNITION_ON:
-                sysLog.info(TAG, "CMD_IGNITION_ON");
                 outputs.setIgnition(useIgnition);
-                extUart.sendCommand(CMD_IGNITION_ON);
+                extUart.sendCommand(CMD_IGNITION_ON, 0);
                 if (autoLaunchWebOnIgn) {
                     webPortal.start();
                 }
+                sysLog.info(TAG, "Ignition -> ON");
                 break;
 
             case CMD_IGNITION_OFF:
-                sysLog.info(TAG, "CMD_IGNITION_OFF");
-                mpuSensor.setActiveTurnSignal(CMD_OFF);
                 outputs.setIgnition(false);
-                extUart.sendCommand(CMD_IGNITION_OFF);
+                extUart.sendCommand(CMD_IGNITION_OFF, 0);
                 if (useIgnition) {
-                    outputs.setBlinkersOff();
                     outputs.setBrakeActive(false);
                     outputs.setEmergencyBrake(false);
+                    if (!outputs.getDiagState().hazardActive) {
+                        inputs.notifySignalsOff();
+                        mpuSensor.setActiveTurnSignal(CMD_OFF);
+                        outputs.setBlinkersOff();
+                    }
+                }
+                if (webPortal.isRunning() && webPortal.getPortalTimeoutMs() > 0) {
                     webPortal.stop();
                 }
+                sysLog.info(TAG, "Ignition -> OFF");
                 break;
 
             case CMD_CALIBRATE:
-                if (useMPU) {
-                    sysLog.info(TAG, "CMD_CALIBRATE (Running MPU calibration...)");
-                    mpuSensor.calibrate();
-                } else {
-                    sysLog.info(TAG, "CMD_CALIBRATE (MPU disabled via useMPU)");
+                if (mpuSensor.calibrate()) {
+                    sysLog.info(TAG, "MPU6050 calibration triggered");
                 }
                 break;
 
             case CMD_CALIBRATED:
-                sysLog.info(TAG, "CMD_CALIBRATED");
-                outputs.triggerCalibrationFlash();
+                outputs.flashAllCorners(3, 70, 70);
+                sysLog.info(TAG, "MPU6050 calibration confirmed (3x flash)");
                 break;
 
             case CMD_WEB:
-                sysLog.info(TAG, "CMD_WEB");
                 webPortal.start();
-                break;
-
-            case CMD_RELAY7_ON:
-                sysLog.info(TAG, "CMD_RELAY7_ON");
-                outputs.setRelay7(true);
-                break;
-
-            case CMD_RELAY7_OFF:
-                sysLog.info(TAG, "CMD_RELAY7_OFF");
-                outputs.setRelay7(false);
-                break;
-
-            case CMD_RELAY8_ON:
-                sysLog.info(TAG, "CMD_RELAY8_ON");
-                outputs.setRelay8(true);
-                break;
-
-            case CMD_RELAY8_OFF:
-                sysLog.info(TAG, "CMD_RELAY8_OFF");
-                outputs.setRelay8(false);
+                sysLog.info(TAG, "Web Portal requested via button combo");
                 break;
 
             case CMD_SLEEP_ENTER:
-                sysLog.info(TAG, "CMD_SLEEP_ENTER");
-                extUart.sendCommand(CMD_SLEEP_ENTER);
+                extUart.sendCommand(CMD_SLEEP_ENTER, 0);
                 extUart.prepareForSleep();
+                sysLog.debug(TAG, "Dispatched CMD_SLEEP_ENTER to UART2");
                 break;
 
             case CMD_WAKE_UP:
-                sysLog.info(TAG, "CMD_WAKE_UP");
                 extUart.resumeFromSleep();
-                extUart.sendCommand(CMD_WAKE_UP);
+                extUart.sendCommand(CMD_WAKE_UP, 0);
+                sysLog.debug(TAG, "Dispatched CMD_WAKE_UP to UART2");
+                break;
+
+            case CMD_RELAY7_ON:
+                outputs.setRelay7Active(true);
+                sysLog.info(TAG, "Auxiliary Relay 7 -> ON");
+                break;
+
+            case CMD_RELAY7_OFF:
+                outputs.setRelay7Active(false);
+                sysLog.info(TAG, "Auxiliary Relay 7 -> OFF");
+                break;
+
+            case CMD_RELAY8_ON:
+                outputs.setRelay8Active(true);
+                sysLog.info(TAG, "Auxiliary Relay 8 -> ON");
+                break;
+
+            case CMD_RELAY8_OFF:
+                outputs.setRelay8Active(false);
+                sysLog.info(TAG, "Auxiliary Relay 8 -> OFF");
+                break;
+
+            case CMD_ALL_LAMPS_ON:
+                outputs.allLampsOn();
+                sysLog.info(TAG, "All 4 corner lights -> ON");
+                break;
+
+            case CMD_ALL_LAMPS_OFF:
+                outputs.allLampsOff();
+                sysLog.info(TAG, "All 4 corner lights -> OFF");
+                break;
+
+            default:
                 break;
         }
     }
 
-    // ========================================================================
-    // 2. Background Event Consumer FreeRTOS Task
-    // ========================================================================
-
-    /**
-     * @brief Sleeps on the central FreeRTOS queue at 0% CPU until an input or
-     *        MPU command arrives, then routes it via handleEvent().
-     */
     void runEventTask(void* arg) {
+        QueueHandle_t q = inputs.queueHandle();
         ButtonEvent evt;
+
         while (true) {
-            if (inputs.receiveEvent(evt)) {
-                handleEvent(evt);
+            if (q != nullptr && xQueueReceive(q, &evt, portMAX_DELAY) == pdTRUE) {
+                processEvent(evt);
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(50));
             }
         }
     }
@@ -214,32 +221,36 @@ namespace {
 } // namespace
 
 // ============================================================================
-// 3. Public EventDispatcher Interface (Global Instance)
+// Public EventDispatcher Interface (Global Instance)
 // ============================================================================
 EventDispatcher events;
 
 esp_err_t EventDispatcher::begin(UBaseType_t taskPriority, uint32_t stackSize, BaseType_t coreId) const {
+    if (inputs.queueHandle() == nullptr) {
+        sysLog.error(TAG, "Cannot start EventDispatcher: input event queue is null!");
+        return ESP_ERR_INVALID_STATE;
+    }
+
     BaseType_t res = xTaskCreatePinnedToCore(
         &runEventTask,
         "event_ctrl_task",
         stackSize,
         nullptr,
         taskPriority,
-        &s_eventTaskHandle,
+        &s_taskHandle,
         coreId
     );
-
     if (res != pdPASS) {
         sysLog.error(TAG, "Failed to create event dispatcher task!");
         return ESP_ERR_NO_MEM;
     }
 
-    sysLog.info(TAG, "Event dispatcher task started on Core %d", coreId);
+    sysLog.info(TAG, "Event dispatcher running on Core %d", coreId);
     return ESP_OK;
 }
 
 UBaseType_t EventDispatcher::stackWordsRemaining() const noexcept {
-    return (s_eventTaskHandle != nullptr) ? uxTaskGetStackHighWaterMark(s_eventTaskHandle) : 0;
+    return (s_taskHandle != nullptr) ? uxTaskGetStackHighWaterMark(s_taskHandle) : 0;
 }
 
 TaskStackList EventDispatcher::allStackWordsRemaining() const noexcept {
@@ -252,11 +263,10 @@ TaskStackList EventDispatcher::allStackWordsRemaining() const noexcept {
         {"Hazards Task Stack",       kHazardTaskCore,     []() noexcept { return outputs.stackWordsRemaining().hazardWords; }},
         {"Brakes Task Stack",        kBrakeTaskCore,      []() noexcept { return outputs.stackWordsRemaining().brakeWords; }},
         {"Horn Relay Task Stack",    kHornTaskCore,       []() noexcept { return outputs.stackWordsRemaining().hornWords; }},
-        {"Running Lights Stack",     kIgnitionTaskCore,   []() noexcept { return outputs.stackWordsRemaining().ignitionWords; }},
-        {"Aux Relays Stack",         kAuxRelayTaskCore,   []() noexcept { return outputs.stackWordsRemaining().auxRelayWords; }},
+        {"Running Lights Stack",     kRunningTaskCore,    []() noexcept { return outputs.stackWordsRemaining().runningWords; }},
         {"Web Portal Task Stack",    kWebTaskCore,        []() noexcept { return webPortal.stackWordsRemaining(); }},
         {"Logger Worker Stack",      kLogTaskCore,        []() noexcept { return sysLog.stackWordsRemaining(); }},
-        {"External UART2 Stack",     0,                   []() noexcept { return extUart.stackWordsRemaining(); }},
+        {"External UART2 Stack",     kUartTaskCore,       []() noexcept { return extUart.stackWordsRemaining(); }},
         {"Watchdog Heartbeat Stack", kCore0WdtTaskCore,   []() noexcept { return supervisor.stackWordsRemaining().core0WdtWords; }}
     };
 

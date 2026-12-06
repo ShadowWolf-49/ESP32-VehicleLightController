@@ -9,8 +9,8 @@
 // System-Wide FreeRTOS Task Stack Telemetry
 // ============================================================================
 struct TaskStackInfo {
-    const char* name;                     // Human-readable task label
-    BaseType_t  coreId;                   // Assigned CPU core (0 or 1)
+    const char* name;                       // Human-readable task label
+    BaseType_t  coreId;                     // Assigned CPU core (0 or 1)
     UBaseType_t (*getFreeWords)() noexcept; // Live stack high-water mark reader
 
     UBaseType_t freeWords() const noexcept {

@@ -25,7 +25,7 @@ void setup() {
   sysLog.begin();
   sysLog.info(TAG, "Starting %s (%s)...", kProgramName, kFirmwareVersion);
 
-  // 3. Configure output GPIOs to safe OFF and start all 5 output tasks
+  // 3. Configure output GPIOs to safe OFF and start all 6 output tasks
   if (outputs.begin() != ESP_OK) {
       sysLog.error(TAG, "Fatal: Failed to initialize outputs!");
       while (true) {

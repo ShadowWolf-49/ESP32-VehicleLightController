@@ -28,6 +28,11 @@ struct WebPortalController {
     bool isRunning() const noexcept;
 
     /**
+     * @brief Thread-safely returns the active portalTimeoutMs setting.
+     */
+    uint32_t getPortalTimeoutMs() const noexcept;
+
+    /**
      * @brief Returns minimum free stack words remaining for the web portal task.
      */
     UBaseType_t stackWordsRemaining() const noexcept;

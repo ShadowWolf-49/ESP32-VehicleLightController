@@ -1,161 +1,99 @@
 #include "storage.hpp"
-#include "config.hpp"
 #include "logging.hpp"
-#include "inputs.hpp"
-#include "outputs.hpp"
-#include "mpu_sensor.hpp"
 #include <Preferences.h>
 #include "freertos/semphr.h"
 
 namespace {
-    constexpr const char* TAG             = "STORAGE";
-    constexpr const char* NVS_NAMESPACE   = "VLC_Cfg";
-    constexpr uint32_t    kMinPortalMs    = 180000; // Minimum allowed portal timeout (180 sec, 0 = never)
-    constexpr uint32_t    kMinSleepDlyMs  = 500;    // Minimum allowed Light Sleep idle delay (0.5 sec)
+    constexpr const char* TAG           = "STORAGE";
+    constexpr const char* NVS_NAMESPACE = "VLC_Cfg";
+    constexpr const char* INIT_FLAG_KEY = "cfg_init";
 
-    FactoryDefaults   s_defaults;
-    SemaphoreHandle_t s_nvsMutex = nullptr;
-    portMUX_TYPE      s_initMux  = portMUX_INITIALIZER_UNLOCKED;
+    SemaphoreHandle_t s_nvsMutex  = nullptr;
+    portMUX_TYPE      s_mutexInit = portMUX_INITIALIZER_UNLOCKED;
 
-    void ensureNvsMutex() {
-        if (s_nvsMutex != nullptr) return;
-        SemaphoreHandle_t created = xSemaphoreCreateMutex();
-        portENTER_CRITICAL(&s_initMux);
-        if (s_nvsMutex == nullptr) {
-            s_nvsMutex = created;
-            created    = nullptr;
-        }
-        portEXIT_CRITICAL(&s_initMux);
-        if (created != nullptr) {
-            vSemaphoreDelete(created);
-        }
-    }
+    struct FactorySnapshot {
+        bool            captured = false;
+        FactoryDefaults data;
+    };
+
+    FactorySnapshot s_defaults;
 
     void captureFactoryDefaultsOnce() {
         if (s_defaults.captured) return;
-        s_defaults.captured                 = true;
-        s_defaults.hazardOffStyle           = hazardOffStyle;
-        s_defaults.useIgnition              = useIgnition;
-        s_defaults.comboWindowMs            = comboWindowMs;
-        s_defaults.calIgnWindowMs           = calIgnWindowMs;
-        s_defaults.useLogging               = useLogging;
-        s_defaults.logLevel                 = logLevel;
-        s_defaults.logTarget                = logTarget;
-        s_defaults.useMPU                   = useMPU;
-        s_defaults.useMPUBrake              = useMPUBrake;
-        s_defaults.useMPUTurnSignal         = useMPUTurnSignal;
-        s_defaults.vehicleYDirection        = vehicleYDirection;
-        s_defaults.mpuCalSamples            = mpuCalSamples;
-        s_defaults.mpuBrakeOnThreshold      = mpuBrakeOnThreshold;
-        s_defaults.mpuBrakeOffThreshold     = mpuBrakeOffThreshold;
-        s_defaults.mpuEmergencyThreshold    = mpuEmergencyThreshold;
-        s_defaults.mpuBrakeConfirmMs        = mpuBrakeConfirmMs;
-        s_defaults.mpuEmergencyConfirmMs    = mpuEmergencyConfirmMs;
-        s_defaults.mpuBrakeReleaseMs        = mpuBrakeReleaseMs;
-        s_defaults.mpuYawCancelDeg          = mpuYawCancelDeg;
-        s_defaults.mpuTurnResetMs           = mpuTurnResetMs;
-        s_defaults.blinkerRateMs            = blinkerRateMs;
-        s_defaults.hazardRateMs             = hazardRateMs;
-        s_defaults.blinkerShortPressMaxMs   = blinkerShortPressMaxMs;
-        s_defaults.blinkerMedPressMaxMs     = blinkerMedPressMaxMs;
-        s_defaults.blinkerShortDurationMs   = blinkerShortDurationMs;
-        s_defaults.blinkerMedDurationMs     = blinkerMedDurationMs;
-        s_defaults.brakeFlashRateMs         = brakeFlashRateMs;
-        s_defaults.brakeFlashDurationMs     = brakeFlashDurationMs;
-        s_defaults.emergencyFlashRateMs     = emergencyFlashRateMs;
-        s_defaults.emergencyFlashDurationMs = emergencyFlashDurationMs;
-        s_defaults.hazardBrakeDutyPercent   = hazardBrakeDutyPercent;
-        s_defaults.useRunningLights         = useRunningLights;
-        s_defaults.useBrakelights           = useBrakelights;
-        s_defaults.apSsid                   = AP_SSID;
-        s_defaults.apPass                   = AP_PASS;
-        s_defaults.autoLaunchWebOnIgn       = autoLaunchWebOnIgn;
-        s_defaults.portalTimeoutMs          = portalTimeoutMs;
-        s_defaults.useLightSleep            = useLightSleep;
-        s_defaults.sleepDelayMs             = sleepDelayMs;
-        s_defaults.useExtUart               = useExtUart;
-    }
 
-    void enforceBounds() {
-        if (portalTimeoutMs != 0 && portalTimeoutMs < kMinPortalMs) {
-            portalTimeoutMs = kMinPortalMs;
-        }
-        if (sleepDelayMs < kMinSleepDlyMs) {
-            sleepDelayMs = kMinSleepDlyMs;
-        }
-        if (mpuCalSamples < kMpuMinCalSamples) {
-            mpuCalSamples = kMpuMinCalSamples;
-        } else if (mpuCalSamples > kMpuMaxCalSamples) {
-            mpuCalSamples = kMpuMaxCalSamples;
-        }
-        if (AP_SSID.length() == 0) {
-            AP_SSID = "Vehicle_Light_Config";
-        }
-        if (AP_PASS.length() < 8) {
-            AP_PASS = "12345678";
-        }
-        if (hazardBrakeDutyPercent < 15) {
-            hazardBrakeDutyPercent = 15;
-        } else if (hazardBrakeDutyPercent > 85) {
-            hazardBrakeDutyPercent = 85;
-        }
-    }
-    void saveUnlocked() {
-        enforceBounds();
+        s_defaults.data.useIgnition              = useIgnition;
+        s_defaults.data.useRunningLights         = useRunningLights;
+        s_defaults.data.useBrakelights           = useBrakelights;
+        s_defaults.data.useMPU                   = useMPU;
+        s_defaults.data.useMPUBrake              = useMPUBrake;
+        s_defaults.data.useMPUTurnSignal         = useMPUTurnSignal;
+        s_defaults.data.useLightSleep            = useLightSleep;
+        s_defaults.data.useLogging               = useLogging;
+        s_defaults.data.useExtUart               = useExtUart;
 
-        Preferences prefs;
-        prefs.begin(NVS_NAMESPACE, false);
-        prefs.putBool("init",       true);
-        prefs.putUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
-        prefs.putBool("useIgn",     useIgnition);
-        prefs.putULong("comboMs",   comboWindowMs);
-        prefs.putULong("cfgIgnMs",  calIgnWindowMs);
-        prefs.putBool("useLog",     useLogging);
-        prefs.putUChar("logLvl",    static_cast<uint8_t>(logLevel));
-        prefs.putUChar("logTgt",    static_cast<uint8_t>(logTarget));
-        prefs.putBool("useMpu",     useMPU);
-        prefs.putBool("mpuBrk",     useMPUBrake);
-        prefs.putBool("mpuTrn",     useMPUTurnSignal);
-        prefs.putFloat("vehYDir",   vehicleYDirection);
-        prefs.putUShort("calSamp",  mpuCalSamples);
-        prefs.putFloat("brkOnTh",   mpuBrakeOnThreshold);
-        prefs.putFloat("brkOffTh",  mpuBrakeOffThreshold);
-        prefs.putFloat("emgTh",     mpuEmergencyThreshold);
-        prefs.putULong("brkCnfMs",  mpuBrakeConfirmMs);
-        prefs.putULong("emgCnfMs",  mpuEmergencyConfirmMs);
-        prefs.putULong("brkRelMs",  mpuBrakeReleaseMs);
-        prefs.putFloat("yawDeg",    mpuYawCancelDeg);
-        prefs.putULong("trnRstMs",  mpuTurnResetMs);
-        prefs.putULong("blkRate",   blinkerRateMs);
-        prefs.putULong("hazRate",   hazardRateMs);
-        prefs.putULong("blkShPrs",  blinkerShortPressMaxMs);
-        prefs.putULong("blkMdPrs",  blinkerMedPressMaxMs);
-        prefs.putULong("blkShDur",  blinkerShortDurationMs);
-        prefs.putULong("blkMdDur",  blinkerMedDurationMs);
-        prefs.putULong("brkFlRt",   brakeFlashRateMs);
-        prefs.putULong("brkFlDur",  brakeFlashDurationMs);
-        prefs.putULong("emgFlRt",   emergencyFlashRateMs);
-        prefs.putULong("emgFlDur",  emergencyFlashDurationMs);
-        prefs.putUChar("hazDuty",   hazardBrakeDutyPercent);
-        prefs.putBool("useRun",     useRunningLights);
-        prefs.putBool("useBrk",     useBrakelights);
-        prefs.putString("apSsid",   AP_SSID);
-        prefs.putString("apPass",   AP_PASS);
-        prefs.putBool("webIgn",     autoLaunchWebOnIgn);
-        prefs.putULong("webTmo",    portalTimeoutMs);
-        prefs.putBool("useSlp",     useLightSleep);
-        prefs.putULong("slpDlyMs",  sleepDelayMs);
-        prefs.putBool("useExtUart", useExtUart);
-        prefs.end();
+        s_defaults.data.logLevel                 = logLevel;
+        s_defaults.data.logTarget                = logTarget;
+
+        s_defaults.data.apSsid                   = AP_SSID;
+        s_defaults.data.apPass                   = AP_PASS;
+        s_defaults.data.autoLaunchWebOnIgn       = autoLaunchWebOnIgn;
+        s_defaults.data.portalTimeoutMs          = portalTimeoutMs;
+
+        s_defaults.data.hazardOffStyle           = hazardOffStyle;
+        s_defaults.data.debounceDelayMs          = debounceDelayMs;
+        s_defaults.data.comboWindowMs            = comboWindowMs;
+        s_defaults.data.calIgnWindowMs           = calIgnWindowMs;
+        s_defaults.data.sleepDelayMs             = sleepDelayMs;
+
+        s_defaults.data.blinkerRateMs            = blinkerRateMs;
+        s_defaults.data.hazardRateMs             = hazardRateMs;
+        s_defaults.data.blinkerShortPressMaxMs   = blinkerShortPressMaxMs;
+        s_defaults.data.blinkerMedPressMaxMs     = blinkerMedPressMaxMs;
+        s_defaults.data.blinkerShortDurationMs   = blinkerShortDurationMs;
+        s_defaults.data.blinkerMedDurationMs     = blinkerMedDurationMs;
+
+        s_defaults.data.brakeFlashRateMs         = brakeFlashRateMs;
+        s_defaults.data.brakeFlashDurationMs     = brakeFlashDurationMs;
+        s_defaults.data.emergencyFlashRateMs     = emergencyFlashRateMs;
+        s_defaults.data.emergencyFlashDurationMs = emergencyFlashDurationMs;
+        s_defaults.data.hazardBrakeDutyPercent   = hazardBrakeDutyPercent;
+
+        s_defaults.data.vehicleYDirection        = vehicleYDirection;
+        s_defaults.data.mpuCalSamples            = mpuCalSamples;
+        s_defaults.data.mpuBrakeOnThreshold      = mpuBrakeOnThreshold;
+        s_defaults.data.mpuBrakeOffThreshold     = mpuBrakeOffThreshold;
+        s_defaults.data.mpuEmergencyThreshold    = mpuEmergencyThreshold;
+        s_defaults.data.mpuBrakeConfirmMs        = mpuBrakeConfirmMs;
+        s_defaults.data.mpuEmergencyConfirmMs    = mpuEmergencyConfirmMs;
+        s_defaults.data.mpuBrakeReleaseMs        = mpuBrakeReleaseMs;
+        s_defaults.data.mpuYawCancelDeg          = mpuYawCancelDeg;
+        s_defaults.data.mpuTurnResetMs           = mpuTurnResetMs;
+
+        s_defaults.captured = true;
     }
 
 } // namespace
 
+// ============================================================================
+// Public ConfigStorage Interface (Global Instance)
+// ============================================================================
 ConfigStorage storage;
 
 bool ConfigStorage::lockNvs(TickType_t ticksToWait) const noexcept {
-    ensureNvsMutex();
-    return (s_nvsMutex != nullptr) && (xSemaphoreTake(s_nvsMutex, ticksToWait) == pdTRUE);
+    if (s_nvsMutex == nullptr) {
+        SemaphoreHandle_t created = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_mutexInit);
+        if (s_nvsMutex == nullptr) {
+            s_nvsMutex = created;
+            created = nullptr;
+        }
+        portEXIT_CRITICAL(&s_mutexInit);
+        if (created != nullptr) {
+            vSemaphoreDelete(created);
+        }
+    }
+    if (s_nvsMutex == nullptr) return false;
+    return xSemaphoreTake(s_nvsMutex, ticksToWait) == pdTRUE;
 }
 
 void ConfigStorage::unlockNvs() const noexcept {
@@ -164,155 +102,233 @@ void ConfigStorage::unlockNvs() const noexcept {
     }
 }
 
-void ConfigStorage::begin() const {
+FactoryDefaults ConfigStorage::getDefaults() const {
     captureFactoryDefaultsOnce();
-    enforceBounds();
+    return s_defaults.data;
+}
+
+esp_err_t ConfigStorage::begin() const {
+    captureFactoryDefaultsOnce();
 
     if (!lockNvs()) {
-        sysLog.error(TAG, "Failed to acquire NVS mutex during begin()");
+        sysLog.error(TAG, "Failed to acquire NVS mutex in begin()");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        unlockNvs();
+        sysLog.error(TAG, "Failed to open NVS namespace '%s'", NVS_NAMESPACE);
+        return ESP_FAIL;
+    }
+
+    const bool isInitialized = prefs.getBool(INIT_FLAG_KEY, false);
+    prefs.end();
+    unlockNvs();
+
+    if (!isInitialized) {
+        sysLog.info(TAG, "First boot detected. Writing factory defaults to NVS...");
+        save();
+    } else {
+        load();
+    }
+    return ESP_OK;
+}
+
+void ConfigStorage::save() const {
+    if (!lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex in save()");
         return;
     }
 
     Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    const bool initialized = prefs.getBool("init", false);
-
-    if (!initialized) {
-        prefs.end();
-        saveUnlocked();
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
         unlockNvs();
-        sysLog.info(TAG, "First boot: saved factory defaults to NVS");
+        sysLog.error(TAG, "Failed to open NVS namespace for writing");
         return;
     }
 
-    hazardOffStyle           = static_cast<HazardOffStyle>(prefs.getUChar("hazStyle", static_cast<uint8_t>(hazardOffStyle)));
-    useIgnition              = prefs.getBool("useIgn", useIgnition);
-    comboWindowMs            = prefs.getULong("comboMs", comboWindowMs);
-    calIgnWindowMs           = prefs.getULong("cfgIgnMs", calIgnWindowMs);
-    useLogging               = prefs.getBool("useLog", useLogging);
-    logLevel                 = static_cast<LogLevel>(prefs.getUChar("logLvl", static_cast<uint8_t>(logLevel)));
-    logTarget                = static_cast<LogTarget>(prefs.getUChar("logTgt", static_cast<uint8_t>(logTarget)));
-    useMPU                   = prefs.getBool("useMpu", useMPU);
-    useMPUBrake              = prefs.getBool("mpuBrk", useMPUBrake);
-    useMPUTurnSignal         = prefs.getBool("mpuTrn", useMPUTurnSignal);
-    vehicleYDirection        = prefs.getFloat("vehYDir", vehicleYDirection);
-    mpuCalSamples            = prefs.getUShort("calSamp", mpuCalSamples);
-    mpuBrakeOnThreshold      = prefs.getFloat("brkOnTh", mpuBrakeOnThreshold);
-    mpuBrakeOffThreshold     = prefs.getFloat("brkOffTh", mpuBrakeOffThreshold);
-    mpuEmergencyThreshold    = prefs.getFloat("emgTh", mpuEmergencyThreshold);
-    mpuBrakeConfirmMs        = prefs.getULong("brkCnfMs", mpuBrakeConfirmMs);
-    mpuEmergencyConfirmMs    = prefs.getULong("emgCnfMs", mpuEmergencyConfirmMs);
-    mpuBrakeReleaseMs        = prefs.getULong("brkRelMs", mpuBrakeReleaseMs);
-    mpuYawCancelDeg          = prefs.getFloat("yawDeg", mpuYawCancelDeg);
-    mpuTurnResetMs           = prefs.getULong("trnRstMs", mpuTurnResetMs);
-    blinkerRateMs            = prefs.getULong("blkRate", blinkerRateMs);
-    hazardRateMs             = prefs.getULong("hazRate", hazardRateMs);
-    blinkerShortPressMaxMs   = prefs.getULong("blkShPrs", blinkerShortPressMaxMs);
-    blinkerMedPressMaxMs     = prefs.getULong("blkMdPrs", blinkerMedPressMaxMs);
-    blinkerShortDurationMs   = prefs.getULong("blkShDur", blinkerShortDurationMs);
-    blinkerMedDurationMs     = prefs.getULong("blkMdDur", blinkerMedDurationMs);
-    brakeFlashRateMs         = prefs.getULong("brkFlRt", brakeFlashRateMs);
-    brakeFlashDurationMs     = prefs.getULong("brkFlDur", brakeFlashDurationMs);
-    emergencyFlashRateMs     = prefs.getULong("emgFlRt", emergencyFlashRateMs);
-    emergencyFlashDurationMs = prefs.getULong("emgFlDur", emergencyFlashDurationMs);
-    hazardBrakeDutyPercent   = prefs.getUChar("hazDuty", hazardBrakeDutyPercent);
-    useRunningLights         = prefs.getBool("useRun", useRunningLights);
-    useBrakelights           = prefs.getBool("useBrk", useBrakelights);
-    AP_SSID                  = prefs.getString("apSsid", AP_SSID);
-    AP_PASS                  = prefs.getString("apPass", AP_PASS);
-    autoLaunchWebOnIgn       = prefs.getBool("webIgn", autoLaunchWebOnIgn);
-    portalTimeoutMs          = prefs.getULong("webTmo", portalTimeoutMs);
-    useLightSleep            = prefs.getBool("useSlp", useLightSleep);
-    sleepDelayMs             = prefs.getULong("slpDlyMs", sleepDelayMs);
-    useExtUart               = prefs.getBool("useExtUart", useExtUart);
+    prefs.putBool("useIgn",     useIgnition);
+    prefs.putBool("useRun",     useRunningLights);
+    prefs.putBool("useBrk",     useBrakelights);
+    prefs.putBool("useMpu",     useMPU);
+    prefs.putBool("useMpuBrk",  useMPUBrake);
+    prefs.putBool("useMpuTurn", useMPUTurnSignal);
+    prefs.putBool("useSlp",     useLightSleep);
+    prefs.putBool("useLog",     useLogging);
+    prefs.putBool("useUart",    useExtUart);
+
+    prefs.putUChar("logLvl",    static_cast<uint8_t>(logLevel));
+    prefs.putUChar("logTgt",    static_cast<uint8_t>(logTarget));
+
+    prefs.putString("apSsid",   AP_SSID);
+    prefs.putString("apPass",   AP_PASS);
+    prefs.putBool("webIgn",     autoLaunchWebOnIgn);
+    prefs.putULong("webTmo",    portalTimeoutMs);
+
+    prefs.putUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
+    prefs.putULong("debMs",     debounceDelayMs);
+    prefs.putULong("comboMs",   comboWindowMs);
+    prefs.putULong("calIgnMs",  calIgnWindowMs);
+    prefs.putULong("slpDlyMs",  sleepDelayMs);
+
+    prefs.putULong("blkRate",   blinkerRateMs);
+    prefs.putULong("hazRate",   hazardRateMs);
+    prefs.putULong("blkShPrs",  blinkerShortPressMaxMs);
+    prefs.putULong("blkMdPrs",  blinkerMedPressMaxMs);
+    prefs.putULong("blkShDur",  blinkerShortDurationMs);
+    prefs.putULong("blkMdDur",  blinkerMedDurationMs);
+
+    prefs.putULong("brkFlRt",   brakeFlashRateMs);
+    prefs.putULong("brkFlDur",  brakeFlashDurationMs);
+    prefs.putULong("emgFlRt",   emergencyFlashRateMs);
+    prefs.putULong("emgFlDur",  emergencyFlashDurationMs);
+    prefs.putUChar("hazDuty",   hazardBrakeDutyPercent);
+
+    prefs.putFloat("vehYDir",   vehicleYDirection);
+    prefs.putUShort("calSamp",  mpuCalSamples);
+    prefs.putFloat("brkOnTh",   mpuBrakeOnThreshold);
+    prefs.putFloat("brkOffTh",  mpuBrakeOffThreshold);
+    prefs.putFloat("emgTh",     mpuEmergencyThreshold);
+    prefs.putULong("brkCnfMs",  mpuBrakeConfirmMs);
+    prefs.putULong("emgCnfMs",  mpuEmergencyConfirmMs);
+    prefs.putULong("brkRelMs",  mpuBrakeReleaseMs);
+    prefs.putFloat("yawDeg",    mpuYawCancelDeg);
+    prefs.putULong("trnRstMs",  mpuTurnResetMs);
+
+    prefs.putBool(INIT_FLAG_KEY, true);
+    prefs.end();
+    unlockNvs();
+    sysLog.info(TAG, "Configuration saved to NVS Flash");
+}
+void ConfigStorage::load() const {
+    if (!lockNvs()) {
+        sysLog.error(TAG, "Failed to acquire NVS mutex in load()");
+        return;
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, true)) {
+        unlockNvs();
+        sysLog.error(TAG, "Failed to open NVS namespace for reading");
+        return;
+    }
+
+    useIgnition              = prefs.getBool("useIgn",     useIgnition);
+    useRunningLights         = prefs.getBool("useRun",     useRunningLights);
+    useBrakelights           = prefs.getBool("useBrk",     useBrakelights);
+    useMPU                   = prefs.getBool("useMpu",     useMPU);
+    useMPUBrake              = prefs.getBool("useMpuBrk",  useMPUBrake);
+    useMPUTurnSignal         = prefs.getBool("useMpuTurn", useMPUTurnSignal);
+    useLightSleep            = prefs.getBool("useSlp",     useLightSleep);
+    useLogging               = prefs.getBool("useLog",     useLogging);
+    useExtUart               = prefs.getBool("useUart",    useExtUart);
+
+    const uint8_t lvl        = prefs.getUChar("logLvl",    static_cast<uint8_t>(logLevel));
+    if (lvl <= LOG_LEVEL_DEBUG) logLevel = static_cast<LogLevel>(lvl);
+    const uint8_t tgt        = prefs.getUChar("logTgt",    static_cast<uint8_t>(logTarget));
+    if (tgt <= LOG_TO_BOTH)     logTarget = static_cast<LogTarget>(tgt);
+
+    AP_SSID                  = prefs.getString("apSsid",   AP_SSID);
+    AP_PASS                  = prefs.getString("apPass",   AP_PASS);
+    autoLaunchWebOnIgn       = prefs.getBool("webIgn",     autoLaunchWebOnIgn);
+    portalTimeoutMs          = prefs.getULong("webTmo",    portalTimeoutMs);
+
+    const uint8_t style      = prefs.getUChar("hazStyle",  static_cast<uint8_t>(hazardOffStyle));
+    if (style >= 1 && style <= 3) {
+        hazardOffStyle = static_cast<HazardOffStyle>(style);
+    }
+
+    debounceDelayMs          = prefs.getULong("debMs",     debounceDelayMs);
+    comboWindowMs            = prefs.getULong("comboMs",   comboWindowMs);
+    calIgnWindowMs           = prefs.getULong("calIgnMs",  calIgnWindowMs);
+    sleepDelayMs             = prefs.getULong("slpDlyMs",  sleepDelayMs);
+
+    blinkerRateMs            = prefs.getULong("blkRate",   blinkerRateMs);
+    hazardRateMs             = prefs.getULong("hazRate",   hazardRateMs);
+    blinkerShortPressMaxMs   = prefs.getULong("blkShPrs",  blinkerShortPressMaxMs);
+    blinkerMedPressMaxMs     = prefs.getULong("blkMdPrs",  blinkerMedPressMaxMs);
+    blinkerShortDurationMs   = prefs.getULong("blkShDur",  blinkerShortDurationMs);
+    blinkerMedDurationMs     = prefs.getULong("blkMdDur",  blinkerMedDurationMs);
+
+    brakeFlashRateMs         = prefs.getULong("brkFlRt",   brakeFlashRateMs);
+    brakeFlashDurationMs     = prefs.getULong("brkFlDur",  brakeFlashDurationMs);
+    emergencyFlashRateMs     = prefs.getULong("emgFlRt",   emergencyFlashRateMs);
+    emergencyFlashDurationMs = prefs.getULong("emgFlDur",  emergencyFlashDurationMs);
+    const uint8_t duty       = prefs.getUChar("hazDuty",   hazardBrakeDutyPercent);
+    hazardBrakeDutyPercent   = (duty < 15) ? 15 : ((duty > 85) ? 85 : duty);
+
+    vehicleYDirection        = prefs.getFloat("vehYDir",   vehicleYDirection);
+    mpuCalSamples            = prefs.getUShort("calSamp",  mpuCalSamples);
+    mpuBrakeOnThreshold      = prefs.getFloat("brkOnTh",   mpuBrakeOnThreshold);
+    mpuBrakeOffThreshold     = prefs.getFloat("brkOffTh",  mpuBrakeOffThreshold);
+    mpuEmergencyThreshold    = prefs.getFloat("emgTh",     mpuEmergencyThreshold);
+    mpuBrakeConfirmMs        = prefs.getULong("brkCnfMs",  mpuBrakeConfirmMs);
+    mpuEmergencyConfirmMs    = prefs.getULong("emgCnfMs",  mpuEmergencyConfirmMs);
+    mpuBrakeReleaseMs        = prefs.getULong("brkRelMs",  mpuBrakeReleaseMs);
+    mpuYawCancelDeg          = prefs.getFloat("yawDeg",    mpuYawCancelDeg);
+    mpuTurnResetMs           = prefs.getULong("trnRstMs",  mpuTurnResetMs);
 
     prefs.end();
-    enforceBounds();
     unlockNvs();
-
-    sysLog.info(TAG, "Loaded saved configuration from NVS");
-}
-void ConfigStorage::save() const {
-    if (!lockNvs()) {
-        sysLog.error(TAG, "Failed to acquire NVS mutex during save()");
-        return;
-    }
-
-    saveUnlocked();
-    unlockNvs();
-
-    sysLog.info(TAG, "Saved configuration to NVS flash");
+    sysLog.info(TAG, "Configuration loaded from NVS Flash");
 }
 
 void ConfigStorage::resetDefaults() const {
-    if (!s_defaults.captured) return;
-
-    if (!lockNvs()) {
-        sysLog.error(TAG, "Failed to acquire NVS mutex during resetDefaults()");
+    captureFactoryDefaultsOnce();
+    if (!s_defaults.captured) {
+        sysLog.error(TAG, "Cannot reset defaults: factory snapshot unavailable");
         return;
     }
 
-    hazardOffStyle           = s_defaults.hazardOffStyle;
-    useIgnition              = s_defaults.useIgnition;
-    comboWindowMs            = s_defaults.comboWindowMs;
-    calIgnWindowMs           = s_defaults.calIgnWindowMs;
-    useLogging               = s_defaults.useLogging;
-    logLevel                 = s_defaults.logLevel;
-    logTarget                = s_defaults.logTarget;
-    useMPU                   = s_defaults.useMPU;
-    useMPUBrake              = s_defaults.useMPUBrake;
-    useMPUTurnSignal         = s_defaults.useMPUTurnSignal;
-    vehicleYDirection        = s_defaults.vehicleYDirection;
-    mpuCalSamples            = s_defaults.mpuCalSamples;
-    mpuBrakeOnThreshold      = s_defaults.mpuBrakeOnThreshold;
-    mpuBrakeOffThreshold     = s_defaults.mpuBrakeOffThreshold;
-    mpuEmergencyThreshold    = s_defaults.mpuEmergencyThreshold;
-    mpuBrakeConfirmMs        = s_defaults.mpuBrakeConfirmMs;
-    mpuEmergencyConfirmMs    = s_defaults.mpuEmergencyConfirmMs;
-    mpuBrakeReleaseMs        = s_defaults.mpuBrakeReleaseMs;
-    mpuYawCancelDeg          = s_defaults.mpuYawCancelDeg;
-    mpuTurnResetMs           = s_defaults.mpuTurnResetMs;
-    blinkerRateMs            = s_defaults.blinkerRateMs;
-    hazardRateMs             = s_defaults.hazardRateMs;
-    blinkerShortPressMaxMs   = s_defaults.blinkerShortPressMaxMs;
-    blinkerMedPressMaxMs     = s_defaults.blinkerMedPressMaxMs;
-    blinkerShortDurationMs   = s_defaults.blinkerShortDurationMs;
-    blinkerMedDurationMs     = s_defaults.blinkerMedDurationMs;
-    brakeFlashRateMs         = s_defaults.brakeFlashRateMs;
-    brakeFlashDurationMs     = s_defaults.brakeFlashDurationMs;
-    emergencyFlashRateMs     = s_defaults.emergencyFlashRateMs;
-    emergencyFlashDurationMs = s_defaults.emergencyFlashDurationMs;
-    hazardBrakeDutyPercent   = s_defaults.hazardBrakeDutyPercent;
-    useRunningLights         = s_defaults.useRunningLights;
-    useBrakelights           = s_defaults.useBrakelights;
-    AP_SSID                  = s_defaults.apSsid;
-    AP_PASS                  = s_defaults.apPass;
-    autoLaunchWebOnIgn       = s_defaults.autoLaunchWebOnIgn;
-    portalTimeoutMs          = s_defaults.portalTimeoutMs;
-    useLightSleep            = s_defaults.useLightSleep;
-    sleepDelayMs             = s_defaults.sleepDelayMs;
-    useExtUart               = s_defaults.useExtUart;
+    useIgnition              = s_defaults.data.useIgnition;
+    useRunningLights         = s_defaults.data.useRunningLights;
+    useBrakelights           = s_defaults.data.useBrakelights;
+    useMPU                   = s_defaults.data.useMPU;
+    useMPUBrake              = s_defaults.data.useMPUBrake;
+    useMPUTurnSignal         = s_defaults.data.useMPUTurnSignal;
+    useLightSleep            = s_defaults.data.useLightSleep;
+    useLogging               = s_defaults.data.useLogging;
+    useExtUart               = s_defaults.data.useExtUart;
 
-    saveUnlocked();
-    unlockNvs();
+    logLevel                 = s_defaults.data.logLevel;
+    logTarget                = s_defaults.data.logTarget;
 
-    const bool ignPinOn = (inputs.getRawMask() & kMaskIgnition) != 0;
-    outputs.setIgnition(useIgnition && ignPinOn);
+    AP_SSID                  = s_defaults.data.apSsid;
+    AP_PASS                  = s_defaults.data.apPass;
+    autoLaunchWebOnIgn       = s_defaults.data.autoLaunchWebOnIgn;
+    portalTimeoutMs          = s_defaults.data.portalTimeoutMs;
 
-    if (useIgnition && !ignPinOn) {
-        outputs.setBrakeActive(false);
-        outputs.setEmergencyBrake(false);
-        if (!outputs.getDiagState().hazardActive) {
-            inputs.notifySignalsOff();
-            mpuSensor.setActiveTurnSignal(CMD_OFF);
-            outputs.setBlinkersOff();
-        }
-    }
+    hazardOffStyle           = s_defaults.data.hazardOffStyle;
+    debounceDelayMs          = s_defaults.data.debounceDelayMs;
+    comboWindowMs            = s_defaults.data.comboWindowMs;
+    calIgnWindowMs           = s_defaults.data.calIgnWindowMs;
+    sleepDelayMs             = s_defaults.data.sleepDelayMs;
 
-    sysLog.info(TAG, "Restored factory defaults and saved to NVS");
-}
+    blinkerRateMs            = s_defaults.data.blinkerRateMs;
+    hazardRateMs             = s_defaults.data.hazardRateMs;
+    blinkerShortPressMaxMs   = s_defaults.data.blinkerShortPressMaxMs;
+    blinkerMedPressMaxMs     = s_defaults.data.blinkerMedPressMaxMs;
+    blinkerShortDurationMs   = s_defaults.data.blinkerShortDurationMs;
+    blinkerMedDurationMs     = s_defaults.data.blinkerMedDurationMs;
 
-FactoryDefaults ConfigStorage::getDefaults() const {
-    captureFactoryDefaultsOnce();
-    return s_defaults;
+    brakeFlashRateMs         = s_defaults.data.brakeFlashRateMs;
+    brakeFlashDurationMs     = s_defaults.data.brakeFlashDurationMs;
+    emergencyFlashRateMs     = s_defaults.data.emergencyFlashRateMs;
+    emergencyFlashDurationMs = s_defaults.data.emergencyFlashDurationMs;
+    hazardBrakeDutyPercent   = s_defaults.data.hazardBrakeDutyPercent;
+
+    vehicleYDirection        = s_defaults.data.vehicleYDirection;
+    mpuCalSamples            = s_defaults.data.mpuCalSamples;
+    mpuBrakeOnThreshold      = s_defaults.data.mpuBrakeOnThreshold;
+    mpuBrakeOffThreshold     = s_defaults.data.mpuBrakeOffThreshold;
+    mpuEmergencyThreshold    = s_defaults.data.mpuEmergencyThreshold;
+    mpuBrakeConfirmMs        = s_defaults.data.mpuBrakeConfirmMs;
+    mpuEmergencyConfirmMs    = s_defaults.data.mpuEmergencyConfirmMs;
+    mpuBrakeReleaseMs        = s_defaults.data.mpuBrakeReleaseMs;
+    mpuYawCancelDeg          = s_defaults.data.mpuYawCancelDeg;
+    mpuTurnResetMs           = s_defaults.data.mpuTurnResetMs;
+
+    sysLog.warn(TAG, "Restored factory defaults to RAM; saving to NVS...");
+    save();
 }

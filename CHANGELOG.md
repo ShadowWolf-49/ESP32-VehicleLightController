@@ -2,13 +2,40 @@
 
 All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are documented in this file.
 
+## - 2026-12-06
+
+*Upgraded from **V1.1.1** to **V1.1.2**.*
+
+### Added
+- **UART2 All-Corner Lamps Override (`config.hpp`, `outputs.hpp`, `outputs.cpp`, `dispatcher.cpp`, `uart.cpp`):**
+  - Added `CMD_ALL_LAMPS_ON` (`$26,0*00\n`) and `CMD_ALL_LAMPS_OFF` (`$27,0*01\n`) along with `OutputController::allLampsOn()` and `OutputController::allLampsOff()` so a connected 2nd ESP32 over UART2 can force all 4 corner lights (`FL`, `FR`, `RL`, `RR`) ON or OFF without energizing the horn, running lights, or auxiliary relays.
+  - Verified and documented incoming `CMD_HORN_ON` (`$8,0*38\n`) and `CMD_HORN_OFF` (`$9,0*39\n`) UART2 commands from the companion ESP32.
+
+### Changed
+- **Documentation & Roadmap (`README.md`):**
+  - Documented all supported incoming UART2 frames (`CMD_HORN_ON/OFF`, `CMD_ALL_LAMPS_ON/OFF`, `CMD_HAZARD_ON/OFF`, `CMD_OFF`, and `CMD_RELAY7/8_ON/OFF`), updated companion project links (**ESP32 CAN-Bus & LoRa Vehicle Gateway** and **ESP32 LoRa Remote Key Fob**), and updated the Roadmap with the planned **2-Tier Plugin Bus Architecture (V2.x Branch)**.
+
+### Fixed
+- **Stuck Brake Light Recovery (`mpu_sensor.cpp`):**
+  - Fixed `updateBrakeDetection()` so `s_brakeStateMailbox` always clears and emits `CMD_AUTO_BRAKE_OFF` when deceleration recovers above `mpuBrakeOffThreshold` while the physical brake pedal is still held, preventing brake lights from staying stuck ON after releasing the pedal at a stop.
+- **Cross-Core `portalTimeoutMs` Synchronization (`web_portal.hpp`, `web_portal.cpp`, `supervisor.cpp`):**
+  - Added thread-safe `WebPortalController::getPortalTimeoutMs()` protected by `s_portalMutex` and refreshed `s_portalStartTimeMs` on `/save` so lowering the timeout mid-session cannot shut down the HTTP server before the response finishes sending.
+- **Light-Sleep UART2 Wakeup Stability (`uart.cpp`, `config.hpp`):**
+  - Enabled the internal pull-up resistor (`INPUT_PULLUP`) on `GPIO 15` (`kExtUartRxPin`) in `UartController::begin()` to keep the RX line idle-HIGH during Light Sleep when the peer ESP32 is disconnected or asleep, and updated outdated `GPIO 34` comments in `config.hpp`.
+- **Turn Signal Queue, Multi-Button Hold Lockout & Hazard Duty Cycle (`inputs.cpp`, `outputs.cpp`, `storage.cpp`):**
+  - Upgraded the blinker command buffer to a 4-item FIFO queue (`s_blinkerCmdQueue`), fixed indefinite latching on long holds (`> 3.0 s`), added `inputs.notifySignalsOff()` + `mpuSensor.setActiveTurnSignal(CMD_OFF)` on timed turn-signal auto-cancel, and phase-locked Hazard+Brake modulation to the full hazard cycle to eliminate 50 Hz relay chatter.
+  - Transitioned `STATE_SINGLE_ACTIVE` into `STATE_COMBO_LOCKED` if a second momentary button is pressed mid-hold so timed release events (`CMD_LEFT_TIME` / `CMD_RIGHT_TIME`) do not fire on multi-button presses.
+  - Reordered `OutputController::allOff()` to overwrite command mailboxes before zeroing output state mailboxes and physical GPIOs, and added a defensive `captureFactoryDefaultsOnce()` call at the top of `ConfigStorage::resetDefaults()`.
+- **Pinout Table Formatting (`README.md`):**
+  - Fixed the missing column pipe on the **Relay 8** pinout table row.
+
 ## - 2026-12-05
 
-*Upgraded from **V1.1.0** to to **V1.1.1**.*
+*Upgraded from **V1.1.0** to **V1.1.1**.*
 
 ### Added
 - **Dynamic 1-Line-Per-Task Stack Registry (`dispatcher.hpp`, `dispatcher.cpp`, `web_portal.cpp`, `web_portal.hpp`):**
-  - Added `TaskStackInfo` / `TaskStackList` and `events.allStackWordsRemaining()` using a `constexpr` Flash table of stateless stack-reader lambdas across all 14 FreeRTOS tasks.
+  - Added `TaskStackInfo` / `TaskStackList` and `events.allStackWordsRemaining()` using a `constexpr` Flash table of stateless stack-reader lambdas across all active FreeRTOS tasks.
   - Added `WebPortalController::stackWordsRemaining()` and updated `/diagnostics` HTML generation, `/diag-data` JSON serialization, and client-side JavaScript to iterate dynamically over the task list.
 
 ### Changed
@@ -29,7 +56,6 @@ All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are doc
 - **Web Portal HTML Escaping & JSON Buffer Headroom (`web_portal.cpp`):**
   - Added `escapeHtml()` sanitization when rendering `AP_SSID` and `AP_PASS` text inputs to prevent quotes or angle brackets from breaking form HTML.
   - Increased `/diag-data` static JSON response buffer from `1536` to `2048` bytes.
-
 ## - 2026-12-04
 
 *Upgraded from **V1.0.0** to **V1.1.0**.*
@@ -75,7 +101,6 @@ All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are doc
 * **Standalone Boot Web Portal Launch:** Auto-launched `webPortal.start()` during `setup()` when `autoLaunchWebOnIgn` is enabled and `useIgnition` is `false` (or `Ignition` is already ON at boot).
 * **Standalone Power Profile Supervision:** Treated `useIgnition == false` as `ignitionOn = true` inside `supervisor.cpp` so the controller remains in **Profile 1 (Active)** instead of entering Light Sleep when no ignition wire is used.
 * **Running Lights Interlock (`OutRunning`):** Gated `outputs.setIgnition(...)` on `useIgnition && ignPinOn` across `setup()`, `dispatcher.cpp`, `web_portal.cpp`, and `storage.cpp` so Running Lights only energize when Ignition Lockout is enabled and physical Ignition (`GPIO 4`) is ON.
-
 ## - 2026-12-03
 
 *Upgraded from **V0.8.6** to **V1.0.0**.*
@@ -97,7 +122,6 @@ All notable changes to the **ESP32 Multi-Core Vehicle Light Controller** are doc
 * **Live Ring-Buffer Log Viewer (`/logs`):** Added a conditional **Live Logs** page and `/logs-data` / `/logs-clear` endpoints in the Web Portal when buffer logging is active.
 * **Configurable Light Sleep Delay & Auto-Launch Controls:** Added `useLightSleep` (`true` default), `sleepDelayMs` (`3000 ms` default), `useIgnition` (`true` default), and `autoLaunchWebOnIgn` (`true` default) to NVS (`"VLC_Cfg"`) and the Web Portal.
 * **Per-Task FreeRTOS Stack Diagnostics:** Replaced periodic 5-second Serial stack dumps (`systemDiagnosticsTask`) with on-demand `stackWordsRemaining()` reporting across all 12 tasks on Core 0 and Core 1 inside `/diagnostics`.
-
 ### Changed
 * **Hardware Output Pinout Reassignment (`config.cpp`):**
   * Moved **Horn** from `GPIO 27` (`HornRelay`) to `GPIO 14` (`OutHorn`) and assigned `GPIO 27` to **Running Lights** (`OutRunning`).

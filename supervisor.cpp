@@ -50,20 +50,18 @@ namespace {
                st.horn || st.brakeRequested || st.hazardActive ||
                st.relay7 || st.relay8;
     }
-
-
     void configureSleepWakePins(bool enable) {
         const gpio_int_type_t wakeLevel = kActiveLowButtons ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
 
-      // Allow incoming UART2 start-bit (LOW level on GPIO 15) to wake ESP32 when UART2 is enabled
-      if (useExtUart) {
-          const auto uartRxPin = static_cast<gpio_num_t>(kExtUartRxPin);
-          if (enable) {
-              gpio_wakeup_enable(uartRxPin, GPIO_INTR_LOW_LEVEL);
-          } else {
-              gpio_wakeup_disable(uartRxPin);
-          }
-      }
+        // Allow incoming UART2 start-bit (LOW level on GPIO 15) to wake ESP32 when UART2 is enabled
+        if (useExtUart) {
+            const auto uartRxPin = static_cast<gpio_num_t>(kExtUartRxPin);
+            if (enable) {
+                gpio_wakeup_enable(uartRxPin, GPIO_INTR_LOW_LEVEL);
+            } else {
+                gpio_wakeup_disable(uartRxPin);
+            }
+        }
 
         if (useIgnition) {
             const auto ignPin = static_cast<gpio_num_t>(Ignition.value);
@@ -133,11 +131,12 @@ namespace {
             }
 
             const uint32_t        now          = millis();
+            const uint32_t        portalTmo    = webPortal.getPortalTimeoutMs();
             const bool            ignPinOn     = (inputs.getRawMask() & kMaskIgnition) != 0;
             const OutputDiagState outDiag      = outputs.getDiagState();
             const bool            auxActive    = outDiag.relay7 || outDiag.relay8;
             const bool            hazardActive = outDiag.hazardActive;
-            const bool            portalBlocks = (portalTimeoutMs > 0) && webPortal.isRunning();
+            const bool            portalBlocks = (portalTmo > 0) && webPortal.isRunning();
             const bool            systemActive = useIgnition
                 ? ignPinOn
                 : (!useLightSleep || anySignalOrInputActive());
@@ -179,7 +178,6 @@ namespace {
                     }
                 }
             }
-
             // Enter ESP32 Light Sleep once idle in Profile 3 for sleepDelayMs
             if (activeProfile == PROFILE_STANDBY && useLightSleep &&
                 (now - standbyStartMs >= sleepDelayMs)) {
@@ -191,7 +189,7 @@ namespace {
                        sleepCheckDiag.hazardActive || sleepCheckDiag.relay7 || sleepCheckDiag.relay8)
                     : anySignalOrInputActive();
 
-                if (wokeBeforeSleep || ((portalTimeoutMs > 0) && webPortal.isRunning())) {
+                if (wokeBeforeSleep || ((webPortal.getPortalTimeoutMs() > 0) && webPortal.isRunning())) {
                     activeProfile = PROFILE_UNKNOWN;
                     vTaskDelay(pdMS_TO_TICKS(20));
                     continue;
@@ -200,7 +198,7 @@ namespace {
                 sysLog.info(TAG, "Entering ESP32 Light Sleep...");
 
                 // If portalTimeoutMs == 0 ("always on"), cleanly stop Wi-Fi before halting clocks
-                const bool restartPortalOnWake = (portalTimeoutMs == 0) && autoLaunchWebOnIgn && webPortal.isRunning();
+                const bool restartPortalOnWake = (webPortal.getPortalTimeoutMs() == 0) && autoLaunchWebOnIgn && webPortal.isRunning();
                 if (webPortal.isRunning()) {
                     webPortal.stop();
                     uint32_t waitMs = 0;
@@ -230,7 +228,7 @@ namespace {
                     xQueueSend(q, &sleepEvt, 0);
                 }
                 vTaskDelay(pdMS_TO_TICKS(5)); // Yields to higher-priority event_ctrl_task to flush UART2
-                
+
                 Serial.flush();
 
                 configureSleepWakePins(true);
@@ -259,7 +257,7 @@ namespace {
                     xQueueSend(q, &wakeEvt, 0);
                 }
                 vTaskDelay(pdMS_TO_TICKS(5)); // Yields to higher-priority event_ctrl_task to flush UART2
-                
+
                 if (restartPortalOnWake) {
                     webPortal.start();
                 }
@@ -278,7 +276,9 @@ namespace {
     }
 
 } // namespace
-
+// ============================================================================
+// Public SystemSupervisor Interface (Global Instance)
+// ============================================================================
 SystemSupervisor supervisor;
 
 esp_err_t SystemSupervisor::begin(UBaseType_t taskPriority, uint32_t stackSize, BaseType_t coreId) const {

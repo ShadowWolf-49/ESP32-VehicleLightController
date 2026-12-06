@@ -56,18 +56,13 @@ namespace {
     uint32_t  s_brakeReleaseStart        = 0;
     EventType s_lastMpuBrakeCmd          = CMD_AUTO_BRAKE_OFF;
 
-
     // Dynamic yaw turn-cancel state (owned exclusively by telemetry task)
     float    s_accumulatedYaw  = 0.0f;
     bool     s_turnInitiated   = false;
     uint32_t s_straightStartMs = 0;
-
     // ========================================================================
     // 2. Mailbox, Math & Event Queue Helpers
     // ========================================================================
-    /**
-     * @brief Peeks the current value stored in a 1-item FreeRTOS mailbox queue.
-     */
     template <typename T>
     T peekMailbox(QueueHandle_t mailbox, T defaultVal) {
         T val = defaultVal;
@@ -77,9 +72,6 @@ namespace {
         return val;
     }
 
-    /**
-     * @brief Atomically overwrites the value stored in a 1-item FreeRTOS mailbox queue.
-     */
     template <typename T>
     void writeMailbox(QueueHandle_t mailbox, T val) {
         if (mailbox != nullptr) {
@@ -87,9 +79,6 @@ namespace {
         }
     }
 
-    /**
-     * @brief Syncs active calibration offsets into the RAM mailbox for instant web reads.
-     */
     void publishCalibrationCache(bool isCalibrated) {
         MpuCalibrationData snapshot;
         snapshot.calibrated    = isCalibrated;
@@ -105,16 +94,10 @@ namespace {
         writeMailbox(s_calDataMailbox, snapshot);
     }
 
-    /**
-     * @brief Computes 3D Euclidean vector magnitude (sqrt(x^2 + y^2 + z^2)).
-     */
     float vectorMagnitude(float x, float y, float z) {
         return sqrtf((x * x) + (y * y) + (z * z));
     }
 
-    /**
-     * @brief Pushes an MPU-generated EventType onto the central InputController queue.
-     */
     void sendMpuEvent(EventType type) {
         QueueHandle_t q = inputs.queueHandle();
         if (q == nullptr) return;
@@ -124,20 +107,10 @@ namespace {
             sysLog.warn(TAG, "Event queue full! Dropped MPU event ID: %u", static_cast<unsigned>(type));
         }
     }
-
     // ========================================================================
     // 3. Static 6-Axis Calibration Routine
     // ========================================================================
-    /**
-     * @brief Captures static accel/gyro drift biases, validates chassis stability
-     *        and mounting pitch limits, and commits offsets to NVS flash & RAM cache.
-     */
-    /**
-     * @brief Captures static accel/gyro drift biases, validates chassis stability
-     *        and mounting pitch limits, and commits offsets to NVS flash & RAM cache.
-     */
     bool runCalibrationRoutine() {
-        // Clamp sample count safely to [200..1000] in case a user enters an out-of-range value
         uint16_t sampleCount = mpuCalSamples;
         if (sampleCount < kMpuMinCalSamples) sampleCount = kMpuMinCalSamples;
         if (sampleCount > kMpuMaxCalSamples) sampleCount = kMpuMaxCalSamples;
@@ -187,7 +160,7 @@ namespace {
         s_accelBiasZ         -= s_measuredGravity;
 
         sysLog.info(TAG, "Offsets -> Accel: [%.4f, %.4f, %.4f] | Pitch: %.2f deg | Motion: %.4f",
-                 s_accelBiasX, s_accelBiasY, s_accelBiasZ, s_staticMountPitchDeg, motionDelta);
+                    s_accelBiasX, s_accelBiasY, s_accelBiasZ, s_staticMountPitchDeg, motionDelta);
 
         if (motionDelta > 1.0f) {
             sysLog.error(TAG, "Calibration FAILED: Excessive motion detected (%.4f m/s^2)", motionDelta);
@@ -219,7 +192,6 @@ namespace {
 
         storage.unlockNvs();
 
-        // Update RAM cache & reset dynamic tracking filters
         publishCalibrationCache(true);
         s_filteredAccelY           = 0.0f;
         s_brakeCandidate           = false;
@@ -232,14 +204,9 @@ namespace {
         sendMpuEvent(CMD_CALIBRATED);
         return true;
     }
-
     // ========================================================================
     // 4. Automated Brake & Turn Signal Cancellation Algorithms
     // ========================================================================
-    /**
-     * @brief Evaluates gravity-compensated forward acceleration with dual-threshold
-     *        hysteresis and physical brake pedal interlocks.
-     */
     void updateBrakeDetection(float vehicleAccelY, uint32_t now) {
         const bool brakeActive   = peekMailbox(s_brakeStateMailbox, false);
         const bool physicalBrake = peekMailbox(s_physBrakeMailbox, false);
@@ -316,7 +283,7 @@ namespace {
                 s_emergencyCandidate = false;
             }
 
-            // Evaluate hysteresis recovery to release automated brake light
+            // Evaluate hysteresis recovery to release automated brake state
             if (vehicleAccelY >= mpuBrakeOffThreshold) {
                 if (!s_brakeReleaseCandidate) {
                     s_brakeReleaseCandidate = true;
@@ -324,39 +291,25 @@ namespace {
                 }
 
                 if (now - s_brakeReleaseStart >= mpuBrakeReleaseMs) {
-                  s_emergencyTriggeredInStop = false;
+                    writeMailbox(s_brakeStateMailbox, false);
+                    s_brakeCandidate           = false;
+                    s_brakeReleaseCandidate    = false;
+                    s_emergencyCandidate       = false;
+                    s_emergencyTriggeredInStop = false;
 
-                  if (!physicalBrake) {
-                      writeMailbox(s_brakeStateMailbox, false);
-                      s_brakeCandidate        = false;
-                      s_brakeReleaseCandidate = false;
-                      s_emergencyCandidate    = false;
-
-                      if (s_lastMpuBrakeCmd != CMD_AUTO_BRAKE_OFF) {
-                          s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
-                          sendMpuEvent(CMD_AUTO_BRAKE_OFF);
-                          sysLog.info(TAG, "Auto-brake OFF (%.2f m/s^2)", vehicleAccelY);
-                      }
-                  } else {
-                      s_brakeReleaseCandidate = false;
-                      if (s_lastMpuBrakeCmd == CMD_EMERGENCY_BRAKE) {
-                          s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
-                          sendMpuEvent(CMD_AUTO_BRAKE_OFF);
-                          sysLog.info(TAG, "Emergency strobe re-armed (%.2f m/s^2)", vehicleAccelY);
-                      }
-                  }
-              }
+                    if (s_lastMpuBrakeCmd != CMD_AUTO_BRAKE_OFF) {
+                        s_lastMpuBrakeCmd = CMD_AUTO_BRAKE_OFF;
+                        sendMpuEvent(CMD_AUTO_BRAKE_OFF);
+                        sysLog.info(TAG, physicalBrake
+                            ? "Auto-brake cleared (pedal still held, %.2f m/s^2)"
+                            : "Auto-brake OFF (%.2f m/s^2)", vehicleAccelY);
+                    }
+                }
             } else {
                 s_brakeReleaseCandidate = false;
             }
         }
     }
-
-    /**
-     * @brief Integrates Z-axis gyro yaw rate to auto-cancel active turn signals
-     *        once a cornering maneuver completes, resetting accumulated yaw if
-     *        the vehicle drives straight for mpuTurnResetMs.
-     */
     void updateTurnDetection(float correctedGyroZ, float dt, uint32_t now) {
         const EventType activeSig = peekMailbox(s_signalModeMailbox, CMD_OFF);
 
@@ -369,7 +322,6 @@ namespace {
             }
 
             if (s_turnInitiated) {
-                // Reset accumulated yaw if vehicle drives straight (< 5 deg/s) for mpuTurnResetMs
                 if (mpuTurnResetMs > 0 && fabsf(gyroZDeg) < 5.0f) {
                     if (s_straightStartMs == 0) {
                         s_straightStartMs = now;
@@ -413,7 +365,6 @@ namespace {
         uint32_t lastUpdateMs = millis();
 
         while (true) {
-            // Run queued calibration asynchronously on the telemetry task thread
             if (peekMailbox(s_calRequestedMailbox, false)) {
                 writeMailbox(s_calRequestedMailbox, false);
                 writeMailbox(s_calibratingMailbox, true);
@@ -423,14 +374,13 @@ namespace {
                 continue;
             }
 
-            // Apply low-power register sleep/wake requested by SystemSupervisor
             const bool wantSleep = peekMailbox(s_sleepCmdMailbox, false);
             if (wantSleep != s_mpuSleeping) {
                 s_mpuSleeping = wantSleep;
                 if (s_available) {
                     s_mpu.enableSleep(s_mpuSleeping);
                     if (!s_mpuSleeping) {
-                        vTaskDelay(pdMS_TO_TICKS(30)); // Allow MPU6050 gyro/accel pipelines to stabilize
+                        vTaskDelay(pdMS_TO_TICKS(30));
                     }
                 }
                 lastUpdateMs = millis();
@@ -441,7 +391,6 @@ namespace {
                 continue;
             }
 
-            // Peek calibration mailbox to yield I2C bus cleanly during calibration
             if (peekMailbox(s_calibratingMailbox, false)) {
                 vTaskDelay(pdMS_TO_TICKS(50));
                 lastUpdateMs = millis();
@@ -505,14 +454,12 @@ namespace {
                 }
             }
 
-            // Adaptive cadence: 10 ms during active turn/braking, 100 ms while cruising
             const bool brakeActive = peekMailbox(s_brakeStateMailbox, false);
             const uint32_t delayMs = (turnEnabled || brakeActive || s_brakeCandidate) ? 10 : 100;
             vTaskDelay(pdMS_TO_TICKS(delayMs));
         }
     }
 } // namespace
-
 // ============================================================================
 // 6. Public MpuController Interface (Global Instance)
 // ============================================================================
@@ -526,7 +473,6 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
         return ESP_OK;
     }
 
-    // 1. Create 1-item FreeRTOS mailboxes for thread-safe cross-core state
     s_calRequestedMailbox = xQueueCreate(1, sizeof(bool));
     s_calibratingMailbox  = xQueueCreate(1, sizeof(bool));
     s_brakeStateMailbox   = xQueueCreate(1, sizeof(bool));
@@ -549,7 +495,6 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
     writeMailbox(s_sleepCmdMailbox, false);
     publishCalibrationCache(false);
 
-    // 2. Initialize MPU6050 over I2C
     if (!s_mpu.begin()) {
         sysLog.warn(TAG, "MPU6050 not detected on I2C bus. Telemetry features disabled.");
         s_available      = false;
@@ -562,7 +507,6 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
     s_mpu.setGyroRange(MPU6050_RANGE_250_DEG);
     s_mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 
-    // 3. Load NVS calibration into RAM cache or run cold-boot calibration
     if (!storage.lockNvs()) {
         sysLog.error(TAG, "Failed to acquire NVS mutex in MpuController::begin()");
         return ESP_ERR_TIMEOUT;
@@ -598,7 +542,6 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
         sysLog.info(TAG, "Loaded NVS calibration into RAM (Mount pitch: %.2f deg)", s_staticMountPitchDeg);
     }
 
-    // 4. Launch telemetry task pinned to configured Core
     BaseType_t res = xTaskCreatePinnedToCore(&runTelemetryTask, "mpu_telem_task", stackSize, nullptr, taskPriority, &s_taskHandle, coreId);
     if (res != pdPASS) {
         sysLog.error(TAG, "Failed to create telemetry task");
@@ -608,7 +551,6 @@ esp_err_t MpuController::begin(UBaseType_t taskPriority, uint32_t stackSize, Bas
     sysLog.info(TAG, "Telemetry task started on Core %d", coreId);
     return ESP_OK;
 }
-
 
 bool MpuController::calibrate() const {
     if (!useMPU || !s_available) {
@@ -625,7 +567,6 @@ bool MpuController::calibrate() const {
     sysLog.info(TAG, "Calibration queued in background");
     return true;
 }
-
 
 void MpuController::setPhysicalBrakePressed(bool pressed) const noexcept {
     writeMailbox(s_physBrakeMailbox, pressed);

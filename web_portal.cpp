@@ -28,12 +28,17 @@ namespace {
 
     uint32_t getRemainingSeconds() {
         uint32_t startMs = 0;
+        uint32_t tmoMs   = 0;
         if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             startMs = s_portalStartTimeMs;
+            tmoMs   = portalTimeoutMs;
             xSemaphoreGive(s_portalMutex);
+        } else {
+            tmoMs = portalTimeoutMs;
         }
+        if (tmoMs == 0) return 0;
         const uint32_t elapsed = millis() - startMs;
-        return (elapsed < portalTimeoutMs) ? (portalTimeoutMs - elapsed) / 1000 : 0;
+        return (elapsed < tmoMs) ? (tmoMs - elapsed) / 1000 : 0;
     }
 
     void setPortalOtaState(bool inProgress, bool refreshTimer = true) {
@@ -52,13 +57,12 @@ namespace {
             xSemaphoreGive(s_portalMutex);
         }
     }
-
     bool isBufferLoggingActive() {
         return useLogging && (logTarget == LOG_TO_BUFFER || logTarget == LOG_TO_BOTH);
     }
 
     String formatRemainingTime() {
-        if (portalTimeoutMs == 0) {
+        if (webPortal.getPortalTimeoutMs() == 0) {
             return "Never (Always On)";
         }
         const uint32_t remSec = getRemainingSeconds();
@@ -66,21 +70,21 @@ namespace {
     }
 
     String buildTimerHeader(bool includeUptime = false) {
+        const uint32_t tmoMs  = webPortal.getPortalTimeoutMs();
         const uint32_t remSec = getRemainingSeconds();
         String h = "<div class='timer'>Portal auto-closes in: <b id='remTime'>" + formatRemainingTime() + "</b>";
         if (includeUptime) {
             h += " | Uptime: <b id='uptime'>--</b>";
         }
         h += "</div>";
-        if (portalTimeoutMs > 0) {
+        if (tmoMs > 0) {
             h += "<script>(function(){let s=" + String(remSec) +
                  ";setInterval(function(){if(s>0){s--;const e=document.getElementById('remTime');"
                  "if(e)e.textContent=Math.floor(s/60)+'m '+(s%60)+'s';}},1000);})();</script>";
         }
         return h;
-
-        
     }
+
     String escapeHtml(const String& raw) {
         String out;
         out.reserve(raw.length() + 8);
@@ -127,7 +131,6 @@ namespace {
         if (sec <= 0.0) return 0;
         return static_cast<uint32_t>(sec * 1000.0 + 0.5);
     }
-
     String buildDiagnosticsHTML() {
         String html;
         html.reserve(6800);
@@ -244,7 +247,6 @@ namespace {
 
         return html;
     }
-
     String buildLogsHTML() {
         String html;
         html.reserve(4200);
@@ -283,7 +285,6 @@ namespace {
                   "</script></body></html>");
         return html;
     }
-
     String buildConfigHTML(const String& statusBanner = "") {
         const FactoryDefaults def = storage.getDefaults();
 
@@ -311,13 +312,12 @@ namespace {
                   ".btns{position:sticky;bottom:0;background:#121212;padding:12px 0;display:flex;gap:10px;border-top:1px solid #333;}"
                   "button{flex:1;padding:12px;font-size:1em;font-weight:bold;border:none;border-radius:5px;cursor:pointer;}"
                   ".btn-ram{background:#0288d1;color:#fff;}.btn-flash{background:#2e7d32;color:#fff;}"
-                  "</style></head><body>");
+                  "</style></head><body><h2>");
 
         html += kProgramName;
         html += F("</h2>");
         html += buildTimerHeader(false);
         html += buildNavBar("cfg");
-
 
         if (statusBanner.length() > 0) {
             const bool isErr = statusBanner.startsWith("ERROR");
@@ -389,7 +389,7 @@ namespace {
         addText("Wi-Fi SSID Name", "apSsid", AP_SSID, def.apSsid, 1, 31);
         addText("Wi-Fi Password (8+ chars)", "apPass", AP_PASS, def.apPass, 8, 63);
         addBool("Auto-Launch Portal on Ignition ON", "webIgn", autoLaunchWebOnIgn, def.autoLaunchWebOnIgn);
-        addNum("Portal Timeout (sec; 0 = never, min 180)", "webTmo", msToSecStr(portalTimeoutMs), msToSecStr(def.portalTimeoutMs), "any", "min='0'");
+        addNum("Portal Timeout (sec; 0 = never, min 180)", "webTmo", msToSecStr(webPortal.getPortalTimeoutMs()), msToSecStr(def.portalTimeoutMs), "any", "min='0'");
 
         html += F("<h3>Turn Signal &amp; Hazard Timings</h3>");
         addNum("Blinker Full-Period Rate (sec)", "blkRate", msToSecStr(blinkerRateMs * 2), msToSecStr(def.blinkerRateMs * 2), "any", "min='0.1'");
@@ -540,7 +540,6 @@ namespace {
                   "</script></body></html>");
         return html;
     }
-
     String buildAboutHTML() {
         String html;
         html.reserve(4800);
@@ -558,7 +557,7 @@ namespace {
                   ".card p{margin:6px 0;}.card b{color:#81d4fa;}"
                   ".row{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #2a2a2a;font-size:0.9em;}"
                   ".row:last-child{border-bottom:none;}.pin{font-family:monospace;color:#81c784;font-weight:bold;}"
-                  "</style></head><body>");
+                  "</style></head><body><h2>");
 
         html += kProgramName;
         html += F("</h2><div class='ver'>Firmware Version: ");
@@ -590,8 +589,7 @@ namespace {
                   "</div></body></html>");
         return html;
     }
-
-        // ========================================================================
+    // ========================================================================
     // 2. HTTP Endpoint Handlers
     // ========================================================================
 
@@ -718,7 +716,6 @@ namespace {
 
         s_server.send(200, "application/json", json);
     }
-
     void handleSavePage() {
         resetPortalTimer();
         // 1. Boolean Feature Toggles
@@ -776,7 +773,14 @@ namespace {
         }
         if (s_server.hasArg("webTmo")) {
             const uint32_t t = secStrToMs(s_server.arg("webTmo"));
-            portalTimeoutMs = (t == 0) ? 0 : ((t < kMinPortalTimeoutMs) ? kMinPortalTimeoutMs : t);
+            const uint32_t clamped = (t == 0) ? 0 : ((t < kMinPortalTimeoutMs) ? kMinPortalTimeoutMs : t);
+            if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                portalTimeoutMs     = clamped;
+                s_portalStartTimeMs = millis();
+                xSemaphoreGive(s_portalMutex);
+            } else {
+                portalTimeoutMs = clamped;
+            }
         }
 
         // 4. Timings & Counts (Converted from seconds to milliseconds)
@@ -800,6 +804,7 @@ namespace {
             const int d = s_server.arg("hazDuty").toInt();
             hazardBrakeDutyPercent = (d < 15) ? 15 : ((d > 85) ? 85 : static_cast<uint8_t>(d));
         }
+
         // 5. MPU6050 Settings
         if (s_server.hasArg("vehYDir"))  vehicleYDirection        = (s_server.arg("vehYDir").toFloat() < 0.0f) ? -1.0f : 1.0f;
         if (s_server.hasArg("calSamp")) {
@@ -830,7 +835,6 @@ namespace {
 
         s_server.send(200, "text/html", buildConfigHTML(msg));
     }
-
     void handleCalibratePage() {
         resetPortalTimer();
         if (!mpuSensor.isAvailable()) {
@@ -871,6 +875,7 @@ namespace {
         Serial.flush();
         ESP.restart();
     }
+
     void handleOtaComplete() {
         if (!Update.hasError()) {
             s_server.send(200, "text/plain", "OK");
@@ -935,7 +940,6 @@ namespace {
         }
     }
 
-
     void handleCaptiveRedirect() {
         resetPortalTimer();
         s_server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
@@ -946,20 +950,19 @@ namespace {
     // ========================================================================
 
     void runPortalTask(void* arg) {
-        if (portalTimeoutMs != 0 && portalTimeoutMs < kMinPortalTimeoutMs) {
-            portalTimeoutMs = kMinPortalTimeoutMs;
-        }
-
-        WiFi.mode(WIFI_AP);
-        WiFi.softAP(AP_SSID.c_str(), AP_PASS.c_str());
-        vTaskDelay(pdMS_TO_TICKS(100));
-
         if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            if (portalTimeoutMs != 0 && portalTimeoutMs < kMinPortalTimeoutMs) {
+                portalTimeoutMs = kMinPortalTimeoutMs;
+            }
             s_stopRequested     = false;
             s_otaInProgress     = false;
             s_portalStartTimeMs = millis();
             xSemaphoreGive(s_portalMutex);
         }
+
+        WiFi.mode(WIFI_AP);
+        WiFi.softAP(AP_SSID.c_str(), AP_PASS.c_str());
+        vTaskDelay(pdMS_TO_TICKS(100));
 
         s_dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
         s_dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
@@ -979,12 +982,13 @@ namespace {
         s_server.onNotFound(handleCaptiveRedirect);
         s_server.begin();
 
-        if (portalTimeoutMs == 0) {
+        const uint32_t bootTmo = webPortal.getPortalTimeoutMs();
+        if (bootTmo == 0) {
             sysLog.info(TAG, "Captive Wi-Fi Portal active (SSID: %s | IP: %s | Timeout: Never)",
                         AP_SSID.c_str(), WiFi.softAPIP().toString().c_str());
         } else {
             sysLog.info(TAG, "Captive Wi-Fi Portal active (SSID: %s | IP: %s | Timeout: %lu s)",
-                        AP_SSID.c_str(), WiFi.softAPIP().toString().c_str(), portalTimeoutMs / 1000);
+                        AP_SSID.c_str(), WiFi.softAPIP().toString().c_str(), bootTmo / 1000);
         }
 
         while (true) {
@@ -1075,6 +1079,15 @@ bool WebPortalController::isRunning() const noexcept {
         xSemaphoreGive(s_portalMutex);
     }
     return running;
+}
+
+uint32_t WebPortalController::getPortalTimeoutMs() const noexcept {
+    uint32_t tmo = portalTimeoutMs;
+    if (s_portalMutex != nullptr && xSemaphoreTake(s_portalMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        tmo = portalTimeoutMs;
+        xSemaphoreGive(s_portalMutex);
+    }
+    return tmo;
 }
 
 UBaseType_t WebPortalController::stackWordsRemaining() const noexcept {
