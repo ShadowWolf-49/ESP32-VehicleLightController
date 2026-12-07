@@ -86,7 +86,6 @@ namespace {
             sysLog.warn(TAG, "Event queue full! Dropped event ID: %u", static_cast<unsigned>(type));
         }
     }
-
     void handleDirectionalPress(uint8_t dirMask, EventType dirCmd,
                                 bool& signalActive, EventType& activeSignalCmd,
                                 bool& isQuickTap, InputState& state,
@@ -144,6 +143,7 @@ namespace {
             trackedMomentary = dirMask;
         }
     }
+
     // ========================================================================
     // 2. High-Priority Debounce & Combo State Machine Task (Core 1)
     // ========================================================================
@@ -275,7 +275,9 @@ namespace {
                     } else if (currMomentary == kMaskHazard || currMomentary == kMaskHorn) {
                         pressStartTime   = now;
                         trackedMomentary = currMomentary;
-                        state            = (comboWindowMs == 0) ? STATE_SINGLE_ACTIVE : STATE_COMBO_WAIT;
+                        state            = (comboWindowMs == 0 && currMomentary != kMaskHazard)
+                                               ? STATE_SINGLE_ACTIVE
+                                               : STATE_COMBO_WAIT;
                     } else {
                         state            = STATE_COMBO_LOCKED;
                         trackedMomentary = 0;
@@ -287,24 +289,13 @@ namespace {
                     state            = STATE_COMBO_LOCKED;
                     trackedMomentary = 0;
                 } else if (currMomentary == 0) {
-                    // Released before comboWindowMs expired -> treat as quick tap
+                    // Released without triggering a combo
                     if (trackedMomentary == kMaskLeft || trackedMomentary == kMaskRight) {
                         const uint32_t durationMs = now - pressStartTime;
                         const EventType timedCmd = (trackedMomentary == kMaskLeft) ? CMD_LEFT_TIME : CMD_RIGHT_TIME;
                         postEvent(timedCmd, durationMs);
                         isQuickTap = true;
-                    }
-                    state            = STATE_IDLE;
-                    trackedMomentary = 0;
-                } else if ((currMomentary & ~trackedMomentary) != 0) {
-                    // Another button pressed besides trackedMomentary -> wait for valid combo or lock out
-                    if ((currMomentary & ~(kComboCalibrate | kComboEnableWeb)) != 0) {
-                        state            = STATE_COMBO_LOCKED;
-                        trackedMomentary = 0;
-                    }
-                } else if (now - pressStartTime >= comboWindowMs) {
-                    // Single button held past comboWindowMs -> promote to single-button hold
-                    if (trackedMomentary == kMaskHazard) {
+                    } else if (trackedMomentary == kMaskHazard) {
                         const OutputDiagState diag = outputs.getDiagState();
                         if (diag.hazardActive) {
                             postEvent(CMD_OFF);
@@ -317,6 +308,20 @@ namespace {
                         }
                         isQuickTap = false;
                     }
+                    state            = STATE_IDLE;
+                    trackedMomentary = 0;
+                } else if ((currMomentary & ~trackedMomentary) != 0) {
+                    // Another button pressed alongside trackedMomentary:
+                    // keep waiting if it's a valid subset of a combo (e.g., Hazard + Left), else lock out
+                    const bool validPartialCombo =
+                        ((currMomentary & ~kComboCalibrate) == 0) ||
+                        ((currMomentary & ~kComboEnableWeb) == 0);
+                    if (!validPartialCombo) {
+                        state            = STATE_COMBO_LOCKED;
+                        trackedMomentary = 0;
+                    }
+                } else if (trackedMomentary != kMaskHazard && (now - pressStartTime >= comboWindowMs)) {
+                    // Non-hazard single button held past comboWindowMs -> promote to single-button hold
                     state = STATE_SINGLE_ACTIVE;
                 }
             } else if (state == STATE_SINGLE_ACTIVE) {
